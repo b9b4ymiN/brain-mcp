@@ -244,3 +244,44 @@ content first:
 through the secret filter. Change the rule in Console › Config ›
 Access ("Send to AI"), or with `outbound = "allow" | "deny"` in the file;
 it applies to the next request without a restart.
+
+## One token per automated client (v2 P2.5)
+
+Give each automated client its own token instead of sharing one. Then the
+Console shows what each one does, and you can stop one without touching the
+others.
+
+| Client | Scopes | Spaces | Why |
+|---|---|---|---|
+| n8n | `read`, `propose` | the spaces its flows write to | flows search and propose; a person approves |
+| zcrew | `read`, `propose` | `company` (or what it works on) | same, kept out of personal |
+| GLM worker | `propose`, `extract` | spaces whose outbound is `allow` | ingests sources and extracts claims; no read, no confirm |
+
+None of them needs `confirm`: their proposals wait in the Inbox for you.
+
+Make each token once and give it only to that client:
+
+```bash
+llm-wiki token new --name n8n        --scopes read,propose     --spaces personal
+llm-wiki token new --name zcrew      --scopes read,propose     --spaces company
+llm-wiki token new --name glm-worker --scopes propose,extract  --spaces personal
+```
+
+Each command prints the token once and a `[[tokens]]` block to paste into
+the access file (or use Console › Access › Create token, which writes the file
+for you). Put each token in that client's own secret store (the n8n
+credential, the zcrew env file), never in a flow or a repo.
+
+**Activity per token.** Every MCP tool call is counted per token, per day,
+per tool, as ok / error / refused, with the time of the last call. Only the
+counts are kept, never arguments or results, for 90 days. Console › Access
+shows the last 7 days next to each token (hover for the tools it uses);
+`GET /api/v1/access/activity?days=N` returns the same as JSON. A token that is
+refused a lot is either misconfigured or being misused.
+
+**Stopping one client.** Disable or delete its token in Console › Access (or
+remove its block from the file and reload). Its next request gets `401`; the
+other tokens keep working with no restart. A deleted token's call history
+stays in the activity view, marked as deleted. If a token may have leaked,
+use Rotate: the old value stops working at once and the new one is shown
+once.

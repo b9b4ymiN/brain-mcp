@@ -32,6 +32,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use tokio::sync::mpsc;
 
+use crate::page_inbox::CallOutcome;
 use crate::engine::{EngineState, WikiEngine};
 use crate::markdown;
 use crate::observability::IngestRateLimiter;
@@ -572,6 +573,7 @@ impl ServerHandler for McpServer {
                     principal = %server.access().name,
                     "tool call DENIED: tool not available for this token"
                 );
+                record_call(&server, &name, CallOutcome::Denied).await;
                 return Err(McpError::invalid_params(
                     format!("tool '{name}' is not available for this token"),
                     None,
@@ -585,6 +587,7 @@ impl ServerHandler for McpServer {
                     principal = %server.principal.id,
                     "tool call DENIED by auth policy"
                 );
+                record_call(&server, &name, CallOutcome::Denied).await;
                 return Err(McpError::internal_error(msg, None));
             }
 
@@ -606,22 +609,49 @@ impl ServerHandler for McpServer {
             // reasoning models.
             let tool_call_timeout = server.tool_call_timeout();
             // v2: resolve + enforce spaces on the agent tools' arguments.
-            let args = v2::prepare_args(&server, &name, args)
-                .map_err(|msg| McpError::invalid_params(msg, None))?;
+            let args = match v2::prepare_args(&server, &name, args) {
+                Ok(args) => args,
+                Err(msg) => {
+                    record_call(&server, &name, CallOutcome::Denied).await;
+                    return Err(McpError::invalid_params(msg, None));
+                }
+            };
+            // v2 P2.5: keep what the activity counter needs; `server` and
+            // `name` move into the blocking task.
+            let activity_server = server.clone();
             let blocking = tokio::task::spawn_blocking(move || tools::call(&server, &name, &args));
-            let result = match tool_call_timeout {
-                Some(timeout) => tokio::time::timeout(timeout, blocking).await.map_err(|_| {
-                    McpError::internal_error(
+            let result: Result<helpers::ToolResult, McpError> = match tool_call_timeout {
+                Some(timeout) => match tokio::time::timeout(timeout, blocking).await {
+                    Ok(joined) => joined.map_err(|e| {
+                        McpError::internal_error(format!("tool task failed: {e}"), None)
+                    }),
+                    Err(_) => Err(McpError::internal_error(
                         format!(
                             "tool call timed out after {secs}s",
                             secs = timeout.as_secs()
                         ),
                         None,
-                    )
-                })?,
-                None => blocking.await,
-            }
-            .map_err(|e| McpError::internal_error(format!("tool task failed: {e}"), None))?;
+                    )),
+                },
+                None => blocking.await.map_err(|e| {
+                    McpError::internal_error(format!("tool task failed: {e}"), None)
+                }),
+            };
+            let result = match result {
+                Ok(result) => {
+                    let outcome = if result.is_error {
+                        CallOutcome::Error
+                    } else {
+                        CallOutcome::Ok
+                    };
+                    record_call(&activity_server, &name_for_status, outcome).await;
+                    result
+                }
+                Err(e) => {
+                    record_call(&activity_server, &name_for_status, CallOutcome::Error).await;
+                    return Err(e);
+                }
+            };
 
             // Send resource update notifications for ingested pages.
             if !result.notify_uris.is_empty() {
@@ -770,5 +800,21 @@ mod tests {
     fn positive_duration_is_not_zero() {
         let positive = std::time::Duration::from_secs(300);
         assert!(!positive.is_zero());
+    }
+}
+
+/// v2 P2.5: count a tool call for the calling token. Runs the SQLite write
+/// off the async workers; a failed write is logged and never fails the call.
+async fn record_call(server: &McpServer, tool: &str, outcome: CallOutcome) {
+    let Some(inbox) = server.page_inbox.clone() else {
+        return;
+    };
+    let token = server.access().name.clone();
+    let tool = tool.to_owned();
+    let joined = tokio::task::spawn_blocking(move || inbox.record_token_call(&token, &tool, outcome)).await;
+    match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "token activity not recorded"),
+        Err(e) => tracing::warn!(error = %e, "token activity task failed"),
     }
 }

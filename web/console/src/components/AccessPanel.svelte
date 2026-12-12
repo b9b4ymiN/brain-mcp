@@ -12,6 +12,7 @@
   import { onMount } from 'svelte'
   import {
     accessGet,
+    accessActivity,
     accessSpaceAdd,
     accessSpacePolicy,
     accessSpaceOutbound,
@@ -24,6 +25,7 @@
     type AccessView,
     type PageWrite,
     type Outbound,
+    type TokenActivity,
   } from '../lib/api'
   import type { ToastStore } from '../lib/toast.svelte'
   import HoloPanel from './HoloPanel.svelte'
@@ -43,6 +45,9 @@
   let needReauth = $state(false)
   let shownToken = $state<{ name: string; token: string; note: string } | null>(null)
   let confirmRemove = $state<string | null>(null)
+  // v2 P2.5: calls per token over the last 7 days
+  let activity = $state<Record<string, TokenActivity>>({})
+  let removedActivity = $state<TokenActivity[]>([])
 
   // new space form
   let newSpace = $state('')
@@ -50,7 +55,7 @@
 
   // new token form
   let tokName = $state('')
-  let tokScopes = $state<Record<string, boolean>>({ read: true, propose: true, confirm: false, admin: false })
+  let tokScopes = $state<Record<string, boolean>>({ read: true, propose: true, confirm: false, extract: false, admin: false })
   let tokSpaces = $state<Record<string, boolean>>({})
 
   function message(cause: unknown, what: string): string {
@@ -66,6 +71,7 @@
     loadError = null
     try {
       view = await accessGet()
+      void loadActivity()
     } catch (cause) {
       loadError =
         cause instanceof ApiError && cause.status === 404
@@ -74,6 +80,34 @@
     } finally {
       loading = false
     }
+  }
+
+  async function loadActivity(): Promise<void> {
+    try {
+      const res = await accessActivity(7)
+      const map: Record<string, TokenActivity> = {}
+      for (const row of res.tokens) map[row.name] = row
+      activity = map
+      removedActivity = res.tokens.filter((row) => row.removed && row.ok + row.error + row.denied > 0)
+    } catch {
+      // activity is extra information; the panel works without it
+      activity = {}
+      removedActivity = []
+    }
+  }
+
+  function lastUsed(at: string | null | undefined): string {
+    if (!at) return 'never'
+    const mins = Math.round((Date.now() - new Date(at).getTime()) / 60000)
+    if (mins < 1) return 'just now'
+    if (mins < 60) return `${mins} min ago`
+    if (mins < 48 * 60) return `${Math.round(mins / 60)} h ago`
+    return `${Math.round(mins / 1440)} days ago`
+  }
+
+  function topTools(row: TokenActivity | undefined): string {
+    if (!row || row.tools.length === 0) return ''
+    return row.tools.map((t) => `${t.tool} ${t.calls}`).join(', ')
   }
 
   async function run(what: string, action: () => Promise<AccessView>): Promise<boolean> {
@@ -234,7 +268,7 @@
 
       <h3 class="acc-title">Tokens</h3>
       <table class="acc-table">
-        <thead><tr><th>Name</th><th>Scopes</th><th>Spaces</th><th>State</th><th></th></tr></thead>
+        <thead><tr><th>Name</th><th>Scopes</th><th>Spaces</th><th>State</th><th>Last 7 days</th><th></th></tr></thead>
         <tbody>
           {#each view.tokens as tok (tok.name)}
             <tr class:acc-off={tok.disabled}>
@@ -254,6 +288,16 @@
                 {/if}
               </td>
               <td>{tok.disabled ? 'disabled' : 'active'}</td>
+              <td title={topTools(activity[tok.name])}>
+                {#if activity[tok.name]}
+                  {activity[tok.name].ok} ok
+                  {#if activity[tok.name].error > 0}· {activity[tok.name].error} errors{/if}
+                  {#if activity[tok.name].denied > 0}· <strong>{activity[tok.name].denied} refused</strong>{/if}
+                  <br /><span class="acc-mono">last used {lastUsed(activity[tok.name].last_at)}</span>
+                {:else}
+                  —
+                {/if}
+              </td>
               <td class="acc-actions">
                 <button type="button" class="action action-secondary" disabled={busy}
                   onclick={() => void run(`Token ${tok.name} ${tok.disabled ? 'enabled' : 'disabled'}`, () => accessTokenUpdate(tok.name, { disabled: !tok.disabled }))}>
@@ -270,6 +314,13 @@
           {/each}
         </tbody>
       </table>
+
+      {#if removedActivity.length > 0}
+        <p class="acc-mono">
+          Deleted tokens with calls in the last 7 days:
+          {removedActivity.map((r) => `${r.name} (${r.ok + r.error + r.denied}, last ${lastUsed(r.last_at)})`).join(', ')}
+        </p>
+      {/if}
 
       <form class="acc-new" onsubmit={(e) => void createToken(e)}>
         <input type="text" placeholder="token name, e.g. n8n" bind:value={tokName} aria-label="New token name" />

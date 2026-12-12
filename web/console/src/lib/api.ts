@@ -1287,6 +1287,26 @@ export async function accessGet(): Promise<AccessView> {
   return request<AccessView>({ method: 'GET', path: '/access' })
 }
 
+/** One token's MCP calls over a period (v2 P2.5). */
+export interface TokenActivity {
+  name: string
+  ok: number
+  error: number
+  denied: number
+  last_at: string | null
+  tools: { tool: string; calls: number }[]
+  /** true when the token is no longer in the access file */
+  removed: boolean
+}
+
+/** `GET /access/activity?days=N` — calls per token. Session only. */
+export async function accessActivity(days = 7): Promise<{ days: number; tokens: TokenActivity[] }> {
+  return request<{ days: number; tokens: TokenActivity[] }>({
+    method: 'GET',
+    path: `/access/activity?days=${encodeURIComponent(String(days))}`,
+  })
+}
+
 function accessPost(path: string, body: unknown = {}): Promise<AccessView> {
   return request<AccessView>({ method: 'POST', path, body, csrf: true })
 }

@@ -361,6 +361,7 @@ pub fn router(state: ConsoleApiState) -> Router {
         .route("/pages/inbox/{proposal_id}/reject", post(pages_reject))
         .route("/access", get(access_get))
         .route("/access/reload", post(access_reload))
+        .route("/access/activity", get(access_activity))
         .route("/access/spaces", post(access_space_add))
         .route("/access/spaces/{name}/policy", post(access_space_policy))
         .route("/access/spaces/{name}/remove", post(access_space_remove))
@@ -2332,6 +2333,56 @@ async fn access_reload(State(state): State<ConsoleApiState>, session: CsrfSessio
         }
         Err(e) => access_error(StatusCode::BAD_REQUEST, e),
     }
+}
+
+#[derive(Deserialize)]
+struct TokenActivityQuery {
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+/// `GET /api/v1/access/activity?days=7` — MCP calls per token (v2 P2.5).
+/// Every token in the access file is listed, with zeros when it made no
+/// call; a name that is no longer in the file is marked `removed`.
+async fn access_activity(
+    State(state): State<ConsoleApiState>,
+    _session: AuthSession,
+    Query(q): Query<TokenActivityQuery>,
+) -> Response {
+    let (registry, _engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let Some(inbox) = state.page_inbox.clone() else {
+        return access_error(StatusCode::NOT_FOUND, "page inbox not attached");
+    };
+    let days = q.days.unwrap_or(7).clamp(1, crate::page_inbox::TOKEN_ACTIVITY_KEEP_DAYS as u32);
+    let rows = match tokio::task::spawn_blocking(move || inbox.token_activity(days)).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => return access_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return access_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let reg = registry.current();
+    let mut by_name: std::collections::BTreeMap<String, crate::page_inbox::TokenActivity> =
+        rows.into_iter().map(|r| (r.token.clone(), r)).collect();
+    let mut tokens: Vec<Value> = Vec::new();
+    for entry in reg.entries() {
+        let a = by_name.remove(&entry.name).unwrap_or_else(|| crate::page_inbox::TokenActivity {
+            token: entry.name.clone(),
+            ..Default::default()
+        });
+        tokens.push(json!({
+            "name": a.token, "ok": a.ok, "error": a.error, "denied": a.denied,
+            "last_at": a.last_at, "tools": a.tools, "removed": false,
+        }));
+    }
+    for (_, a) in by_name {
+        tokens.push(json!({
+            "name": a.token, "ok": a.ok, "error": a.error, "denied": a.denied,
+            "last_at": a.last_at, "tools": a.tools, "removed": true,
+        }));
+    }
+    Json(json!({ "days": days, "tokens": tokens })).into_response()
 }
 
 #[derive(Deserialize)]

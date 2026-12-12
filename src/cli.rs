@@ -284,7 +284,7 @@ pub enum TokenAction {
         /// Client name, e.g. `claude-code` (a-z, 0-9, '-', '_').
         #[arg(long)]
         name: String,
-        /// Comma-separated scopes: read, propose, confirm, admin.
+        /// Comma-separated scopes: read, propose, confirm, extract, admin.
         #[arg(long, default_value = "read,propose")]
         scopes: String,
         /// Comma-separated spaces, or `*` for all.

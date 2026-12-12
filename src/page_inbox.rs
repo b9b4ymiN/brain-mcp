@@ -120,6 +120,46 @@ pub struct ProcedureStats {
 }
 
 /// The page inbox + audit log.
+/// How one MCP tool call ended, for [`PageInbox::record_token_call`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// The tool ran and returned a result.
+    Ok,
+    /// The tool ran and returned an error.
+    Error,
+    /// The call was refused before the tool ran (scope, space or hidden tool).
+    Denied,
+}
+
+/// Days of per-token activity kept.
+pub const TOKEN_ACTIVITY_KEEP_DAYS: i64 = 90;
+
+/// One token's calls over a period (v2 P2.5).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct TokenActivity {
+    /// Token name from the access file.
+    pub token: String,
+    /// Calls that ran and succeeded.
+    pub ok: u64,
+    /// Calls that ran and returned an error.
+    pub error: u64,
+    /// Calls refused before running.
+    pub denied: u64,
+    /// RFC 3339 time of the last call.
+    pub last_at: Option<String>,
+    /// Most used tools (up to 5).
+    pub tools: Vec<ToolCount>,
+}
+
+/// Calls of one tool.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolCount {
+    /// Tool name.
+    pub tool: String,
+    /// All calls (ok + error + denied).
+    pub calls: u64,
+}
+
 pub struct PageInbox {
     path: PathBuf,
     lock: Mutex<()>,
@@ -191,6 +231,16 @@ impl PageInbox {
                space TEXT NOT NULL,
                at TEXT NOT NULL,
                PRIMARY KEY(client_id, operation_id)
+             );
+             CREATE TABLE IF NOT EXISTS token_activity(
+               token TEXT NOT NULL,
+               day TEXT NOT NULL,
+               tool TEXT NOT NULL,
+               ok INTEGER NOT NULL DEFAULT 0,
+               error INTEGER NOT NULL DEFAULT 0,
+               denied INTEGER NOT NULL DEFAULT 0,
+               last_at TEXT NOT NULL,
+               PRIMARY KEY(token, day, tool)
              );",
         )?;
         // A crash between claiming a proposal and recording the decision
@@ -391,6 +441,88 @@ impl PageInbox {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Count one MCP tool call for a token (v2 P2.5). One row per token,
+    /// day and tool; only counts and the last time are kept, never
+    /// arguments or results.
+    pub fn record_token_call(&self, token: &str, tool: &str, outcome: CallOutcome) -> Result<()> {
+        let now = Utc::now();
+        let day = now.format("%Y-%m-%d").to_string();
+        let (ok, error, denied) = match outcome {
+            CallOutcome::Ok => (1, 0, 0),
+            CallOutcome::Error => (0, 1, 0),
+            CallOutcome::Denied => (0, 0, 1),
+        };
+        // tool names come from the client; keep them short
+        let tool: String = tool.chars().take(64).collect();
+        let _guard = self.lock.lock();
+        self.conn()?.execute(
+            "INSERT INTO token_activity(token,day,tool,ok,error,denied,last_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(token,day,tool) DO UPDATE SET
+               ok=ok+excluded.ok, error=error+excluded.error,
+               denied=denied+excluded.denied, last_at=excluded.last_at",
+            params![token, day, tool, ok, error, denied, now.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Calls per token over the last `days` days (today included), newest
+    /// use first. Rows older than [`TOKEN_ACTIVITY_KEEP_DAYS`] are deleted
+    /// here.
+    pub fn token_activity(&self, days: u32) -> Result<Vec<TokenActivity>> {
+        let today = Utc::now().date_naive();
+        let since = (today - chrono::Duration::days(i64::from(days.max(1)) - 1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let keep_from = (today - chrono::Duration::days(TOKEN_ACTIVITY_KEEP_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        let conn = self.conn()?;
+        {
+            let _guard = self.lock.lock();
+            conn.execute("DELETE FROM token_activity WHERE day < ?1", [&keep_from])?;
+        }
+        let mut stmt = conn.prepare(
+            "SELECT token, tool, SUM(ok), SUM(error), SUM(denied), MAX(last_at)
+             FROM token_activity WHERE day >= ?1 GROUP BY token, tool",
+        )?;
+        let rows = stmt.query_map([&since], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut by_token: std::collections::BTreeMap<String, TokenActivity> = Default::default();
+        for row in rows {
+            let (token, tool, ok, error, denied, last_at) = row?;
+            let entry = by_token.entry(token.clone()).or_insert_with(|| TokenActivity {
+                token,
+                ..Default::default()
+            });
+            entry.ok += ok as u64;
+            entry.error += error as u64;
+            entry.denied += denied as u64;
+            if entry.last_at.as_deref().is_none_or(|l| l < last_at.as_str()) {
+                entry.last_at = Some(last_at);
+            }
+            entry.tools.push(ToolCount {
+                tool,
+                calls: (ok + error + denied) as u64,
+            });
+        }
+        let mut out: Vec<TokenActivity> = by_token.into_values().collect();
+        for t in &mut out {
+            t.tools.sort_by(|a, b| b.calls.cmp(&a.calls).then(a.tool.cmp(&b.tool)));
+            t.tools.truncate(5);
+        }
+        out.sort_by(|a, b| b.last_at.cmp(&a.last_at));
+        Ok(out)
     }
 
     /// True when a pending proposal for `uri` exists.
