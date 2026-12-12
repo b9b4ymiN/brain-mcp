@@ -1,0 +1,28 @@
+flowchart TB
+  accTitle: Write path from brain_propose to brain_confirm
+  accDescr: Every agent write goes through brain_propose. Claims always wait in the Inbox. Page writes follow the space policy, except profile and procedure pages, which always wait. A different token with the confirm scope, or the owner in the Console, approves or rejects the proposal.
+
+  agent(["Agent<br>brain_propose"])
+  kind{"What is written?"}
+  claim["Claim<br>subject · predicate · value"]
+  page["Page<br>uri + content"]
+  guarded{"type is profile<br>or procedure?"}
+  policy{"Space page_write"}
+  auto["Write now<br>validate · Git commit · audit row"]
+  inbox[("Inbox<br>proposal waits")]
+  approver(["Approver<br>other token with confirm<br>or owner in Console"])
+  approve["Approve<br>commit page or<br>activate claim"]
+  reject["Reject<br>nothing changes"]
+
+  agent --> kind
+  kind -->|"claim"| claim
+  kind -->|"page"| page
+  claim --> inbox
+  page --> guarded
+  guarded -->|"yes"| inbox
+  guarded -->|"no"| policy
+  policy -->|"auto"| auto
+  policy -->|"inbox"| inbox
+  inbox --> approver
+  approver --> approve
+  approver --> reject

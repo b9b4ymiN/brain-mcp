@@ -1,0 +1,24 @@
+flowchart LR
+  accTitle: brain_recall read pipeline
+  accDescr: brain_recall narrows the search to the spaces the token may read. It runs BM25 over pages and FTS5 over confirmed claims, keeps only claims valid at as_of, and adds pages that link to the top three page hits at half weight. The three lists are fused with reciprocal-rank fusion and the top results are returned.
+
+  q(["Agent calls<br>brain_recall"])
+  scope["1 · Scope<br>spaces the token may read"]
+  pages["2a · Pages<br>Tantivy BM25<br>Thai bigram tokenizer"]
+  facts["2b · Claims<br>SQLite FTS5<br>confirmed only"]
+  valid{"3 · Valid at as_of?<br>not superseded<br>not retracted"}
+  hop["4 · Expand<br>pages linking to the<br>top 3 hits · half weight"]
+  rrf["5 · Fuse<br>reciprocal-rank fusion k=60"]
+  out(["6 · Top-k results<br>snippet · source · space · valid time"])
+  get(["brain_get<br>full item"])
+
+  q --> scope
+  scope --> pages
+  scope --> facts
+  facts --> valid
+  valid -->|"keep"| rrf
+  pages --> rrf
+  pages --> hop
+  hop --> rrf
+  rrf --> out
+  out -.->|"read one item"| get
