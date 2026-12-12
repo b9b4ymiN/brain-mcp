@@ -796,3 +796,61 @@ fn spaces_create_set_default_updates_the_running_engine() {
     .unwrap();
     assert_eq!(engine.state.read().default_wiki_name(), "third");
 }
+
+#[test]
+fn create_retries_the_first_commit_when_git_exists_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("brain");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"brain\"\n\n[[wikis]]\nname = \"brain\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    // An earlier run left `.git` behind but no commit.
+    std::fs::create_dir_all(&wiki_path).unwrap();
+    llm_wiki::git::init_repo(&wiki_path).unwrap();
+    assert!(llm_wiki::git::current_head(&wiki_path).is_none());
+
+    let report = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+
+    assert!(report.committed, "first commit made on re-run");
+    assert!(llm_wiki::git::current_head(&wiki_path).is_some());
+}
+
+#[test]
+fn spaces_create_mounts_an_unmounted_listed_wiki_before_set_default() {
+    use llm_wiki::engine::WikiEngine;
+    use llm_wiki::ops;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_path(dir.path());
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    spaces::create(&first, "first", None, false, true, &cfg, None).unwrap();
+    spaces::create(&second, "second", None, false, false, &cfg, None).unwrap();
+
+    let engine = WikiEngine::build(&cfg).unwrap();
+    engine.unmount_wiki("second").unwrap();
+    assert!(!engine.state.read().spaces.contains_key("second"));
+
+    ops::spaces_create(
+        &second,
+        "second",
+        None,
+        false,
+        true,
+        &cfg,
+        Some(&engine),
+        None,
+    )
+    .unwrap();
+
+    let state = engine.state.read();
+    assert!(state.spaces.contains_key("second"), "mounted again");
+    assert_eq!(state.default_wiki_name(), "second");
+}

@@ -29,8 +29,11 @@ pub fn spaces_create(
     )?;
 
     if let Some(engine) = engine {
-        // Hot reload: mount the new wiki in the running engine
-        if report.registered {
+        // Hot reload: mount the new wiki in the running engine. A wiki that
+        // was already in the config but is not mounted is mounted now too,
+        // so that it can become the default below.
+        let mounted = engine.state.read().spaces.contains_key(name);
+        if report.registered || !mounted {
             let entry = WikiEntry {
                 name: name.to_string(),
                 path: report.path.clone(),
