@@ -275,3 +275,34 @@ async fn english_queries_no_worse_than_en_stem_baseline() {
         assert!(th_hit >= *hit, "{cat} got worse: {th_hit} < {hit}");
     }
 }
+
+/// P1.8: write brain_recall's top-20 keys per query to JSON so the vector
+/// experiment (`scripts/v2/vector_experiment.py`) fuses against the real
+/// lexical ranking. Path: env `THAI_EVAL_DUMP`, else
+/// `target/thai_eval_lexical.json`.
+#[tokio::test]
+#[ignore = "writes a file for scripts/v2/vector_experiment.py"]
+async fn dump_brain_recall_ranks() {
+    let (h, set) = seeded(None);
+    let mut out = serde_json::Map::new();
+    for q in set["queries"].as_array().unwrap() {
+        let query = q["query"].as_str().unwrap();
+        let v = h
+            .call(DESKTOP, "brain_recall", json!({"query": query, "top_k": 20}))
+            .await
+            .unwrap_or(Value::Null);
+        let keys: Vec<Value> = v["results"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(result_key)
+            .map(Value::String)
+            .collect();
+        out.insert(query.to_owned(), Value::Array(keys));
+    }
+    let path = std::env::var("THAI_EVAL_DUMP")
+        .unwrap_or_else(|_| "target/thai_eval_lexical.json".to_owned());
+    std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(out)).unwrap()).unwrap();
+    println!("wrote {path}");
+}

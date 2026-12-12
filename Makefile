@@ -3,7 +3,7 @@
 DEBUG_BIN := ./target/debug/llm-wiki
 REL_BIN   := ./target/release/llm-wiki
 
-.PHONY: thai-eval build build-release validate-py validate-py-engine validate-py-acp validate-py-mcp pre-release
+.PHONY: vector-experiment thai-eval build build-release validate-py validate-py-engine validate-py-acp validate-py-mcp pre-release
 
 # ── Build ──────────────────────────────────────────────────────────────────────
 
@@ -40,3 +40,8 @@ pre-release:
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
 	cargo build --release --locked
+
+# v2 P1.8: lexical vs vector vs hybrid on the Thai eval (needs: pip install sqlite-vec numpy fastembed)
+vector-experiment:
+	THAI_EVAL_DUMP=target/thai_eval_lexical.json cargo test --locked --test v2_p1_1_thai_eval dump_brain_recall_ranks -- --ignored
+	python3 scripts/v2/vector_experiment.py --lexical target/thai_eval_lexical.json --out target/vector-report.md
