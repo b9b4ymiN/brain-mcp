@@ -42,10 +42,13 @@ services:
     # watcher is on. Matches the Dockerfile CMD default (Layer 2 — see
     # src/watch.rs). Override per-deployment if you want the watcher off.
     command: ["serve", "--http", ":2901"]
-    # Loopback-only publish. For any non-local access, put a reverse proxy
-    # (nginx/caddy) in front that terminates TLS and forwards to 127.0.0.1:8080.
+    # v2 P0.7: loopback-only publish. Port 2901 is reachable from this host
+    # only, so the only way in from outside is through whatever runs on the
+    # host and forwards to 127.0.0.1:2901 (cloudflared tunnel, Caddy, nginx).
+    # Publishing on 0.0.0.0 would let anyone who can reach the host's port
+    # 2901 skip Cloudflare Access. See docs/guides/v2-access.md.
     ports:
-      - "0.0.0.0:2901:2901"
+      - "127.0.0.1:2901:2901"
     volumes:
       # Semantic store + indexes + state. Must be writable by uid 1000 (brain).
       - ./data:/data
@@ -64,6 +67,10 @@ services:
       # Console bootstrap secret (Phase G). Optional if BRAIN_USERNAME+PASSWORD
       # are set; this takes priority when present.
       - ./secrets:/run/secrets:ro
+      # v2 token registry (scopes, spaces, page policy, Cloudflare Access).
+      # Create ./config/access.toml first (see docs/guides/v2-access.md),
+      # then uncomment this line and BRAIN_MCP_ACCESS_FILE below.
+      # - ./config/access.toml:/data/access.toml:ro
     environment:
       # tracing filter — adjust per-operator preference.
       - RUST_LOG=llm_wiki=info,warn
@@ -94,6 +101,8 @@ services:
       # exposing /mcp publicly (http_bind_all_interfaces=true). Loopback
       # deployments can leave this unset for backward-compatible no-auth.
       - BRAIN_MCP_TOKENS=${BRAIN_MCP_TOKENS:-}
+      # v2 token registry path inside the container (empty = not used).
+      # - BRAIN_MCP_ACCESS_FILE=/data/access.toml
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:2901/health"]
