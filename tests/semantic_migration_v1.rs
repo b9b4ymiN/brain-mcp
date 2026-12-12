@@ -52,6 +52,7 @@ fn stock_draft(subject: &str, value: i64) -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 
@@ -788,8 +789,10 @@ fn fresh_store_is_at_v5_without_domain_column() {
     let (store, _admin) =
         SemanticStore::create(&root, enabled(parent.path())).expect("create");
 
-    assert_eq!(CURRENT_DISK_SCHEMA_VERSION, 5);
-    assert_eq!(store.schema_version(), 5);
+    // v2 P0.3 bumped the gate to 6 (claim_status.space); the v5 shape
+    // checks below still hold on a v6 store.
+    assert_eq!(CURRENT_DISK_SCHEMA_VERSION, 6);
+    assert_eq!(store.schema_version(), 6);
 
     let db_path = root.join("semantic.sqlite3");
     drop(store);

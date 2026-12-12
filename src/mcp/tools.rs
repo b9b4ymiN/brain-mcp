@@ -89,7 +89,7 @@ fn annotations_for(name: &str) -> ToolAnnotations {
         | "wiki_graph" | "wiki_resolve" | "wiki_lint" | "wiki_suggest" | "profile_get"
         | "semantic_search" | "semantic_get" | "procedural_find" | "procedural_get"
         | "graph_neighbors" | "audit_history" | "wiki_index_status" | "brain_status"
-        | "brain_search" | "brain_get" => read_only(),
+        | "brain_search" | "brain_get" | "brain_recall" => read_only(),
         // brain_* mutations (Phase C C2 / Phase D D2/D3)
         "brain_capture"
         | "brain_confirm"
@@ -431,7 +431,8 @@ pub fn tool_list() -> Vec<Tool> {
             schema(
                 json!({
                     "section": opt_str("Profile section: rules | identity | style | stack | constraints"),
-                    "wiki": opt_str("Target wiki name"),
+                    "space": opt_str("Space to read (default: the token's default space)"),
+                    "wiki": opt_str("Target wiki name (admin; agents use space)"),
                 }),
                 &[],
             ),
@@ -530,7 +531,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_extract",
-            "Extract claims from a quarantined chunk via the real AI provider, validate evidence against actual rendition bytes, and propose the supported ones",
+            "Extract claims from a quarantined chunk via the real AI provider, validate evidence against actual rendition bytes, and propose the supported ones. Refused before any network call when the chunk's space has outbound = deny; claims land in the chunk's space",
             schema(
                 json!({
                     "capture_operation_id": str_prop("The chunk capture operation id (from brain_ingest_source) to extract from"),
@@ -538,6 +539,7 @@ pub fn tool_list() -> Vec<Tool> {
                     "model": opt_str("Model name/id used for the inference"),
                     "prompt_version": opt_str("Prompt version identifier (default: the built-in extraction prompt version)"),
                     "local_only": opt_bool("Never send this chunk to the AI provider — deny the call outright (default false)"),
+                    "space": opt_str("Space the claim belongs to (default: your token's default space)"),
                 }),
                 &["capture_operation_id", "method"],
             ),
@@ -555,20 +557,39 @@ pub fn tool_list() -> Vec<Tool> {
                 json!({
                     "query": str_prop("Search query (subject or predicate substring)"),
                     "domain": opt_str("Filter by domain (e.g. stocks, projects)"),
+                    "space": opt_str("Only claims in this space (default: every space you may read)"),
                     "top_k": opt_int("Max results (default 10)"),
                 }),
                 &["query"],
             ),
         ),
         Tool::new(
-            "brain_get",
-            "Read claims for a subject from the semantic brain",
+            "brain_recall",
+            "Search everything you may read in one call: wiki pages and confirmed claims across your spaces, merged by rank, Thai and English. Results carry a snippet, source, space and valid time; read one in full with brain_get. Start here.",
             schema(
                 json!({
-                    "subject": str_prop("Subject to look up"),
-                    "domain": opt_str("Filter by domain"),
+                    "query": str_prop("What to look for"),
+                    "spaces": {"type": "array", "items": {"type": "string"}, "description": "Limit to these spaces (default: every space you may read)"},
+                    "top_k": opt_int("Max results (default 10, max 50)"),
+                    "as_of": opt_str("Only claims valid at this time, RFC 3339 (default: now)"),
+                    "history": {"type": "boolean", "description": "Also return claims outside their valid time, marked valid_now=false (default false)"},
+                    "expand": {"type": "boolean", "description": "Add pages that link to the top page hits (default true)"},
                 }),
-                &["subject"],
+                &["query"],
+            ),
+        ),
+        Tool::new(
+            "brain_get",
+            "Read one thing in full: a page or procedure by uri/slug, a claim by id, or the confirmed claims for a subject",
+            schema(
+                json!({
+                    "id": opt_str("A claim id (UUID) or a page uri/slug"),
+                    "uri": opt_str("Page or procedure to read, e.g. wiki://personal/concepts/x"),
+                    "subject": opt_str("Subject whose confirmed claims to read"),
+                    "domain": opt_str("Filter claims by domain"),
+                    "backlinks": {"type": "boolean", "description": "With a page: also list pages that link to it"},
+                }),
+                &[],
             ),
         ),
         // brain_* mutation tools (Phase C Task C2)
@@ -584,19 +605,22 @@ pub fn tool_list() -> Vec<Tool> {
                     "value": str_prop("Claim value"),
                     "domain": opt_str("Optional domain tag (e.g. stocks, projects). Entity Identity Reform: domain is a categorization tag, not part of entity identity."),
                     "claim_kind": opt_str("Claim kind (default: user_assertion)"),
+                    "space": opt_str("Space the claim belongs to (default: your token's default space)"),
                 }),
                 &["operation_id", "utterance", "subject", "predicate", "value"],
             ),
         ),
         Tool::new(
             "brain_confirm",
-            "Confirm a proposed claim in the semantic brain",
+            "Approve or reject a pending proposal by proposal_id (a claim or a page). Call with no arguments to list proposals waiting in your spaces. A token cannot approve its own proposal (only an admin may); proposal_operation_id confirms your own claim and is admin-only.",
             schema(
                 json!({
-                    "operation_id": str_prop("Unique operation id"),
-                    "proposal_operation_id": str_prop("The capture operation id to confirm"),
+                    "operation_id": opt_str("Unique operation id (optional; idempotency key)"),
+                    "proposal_operation_id": opt_str("The capture/propose operation id of a claim to confirm"),
+                    "proposal_id": opt_str("Id of a pending proposal (returned by brain_propose)"),
+                    "decision": opt_str("approve (default) or reject"),
                 }),
-                &["operation_id", "proposal_operation_id"],
+                &[],
             ),
         ),
         Tool::new(
@@ -617,21 +641,32 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_propose",
-            "Propose a claim derived by inference (AI worker write path) — always status 'proposed', never auto-confirmed",
+            "Propose a change. A claim: give operation_id, subject, predicate, value, and utterance (the text the claim comes from) — always 'proposed', never auto-confirmed; another token approves it. A page: give uri and content (full Markdown with frontmatter), or uri with type and title for a new empty page — written at once where the space allows it, otherwise queued for approval; profile and procedure pages always need approval.",
             schema(
                 json!({
-                    "operation_id": str_prop("Unique operation id (for idempotency)"),
-                    "subject": str_prop("Claim subject"),
-                    "predicate": str_prop("Claim predicate"),
-                    "value": str_prop("Claim value"),
+                    "operation_id": opt_str("Unique operation id (for idempotency; required for claims)"),
+                    "subject": opt_str("Claim subject"),
+                    "predicate": opt_str("Claim predicate"),
+                    "value": opt_str("Claim value"),
+                    "utterance": opt_str("Source text the claim comes from, e.g. what the user said (kept as evidence)"),
+                    "uri": opt_str("Page to write, e.g. wiki://personal/concepts/x (page proposals)"),
+                    "content": opt_str("Full page content including frontmatter (page proposals)"),
+                    "kind": opt_str("\"session_summary\" for an end-of-session summary from a client hook (needs summary; always queued for approval; secrets redacted; daily cap per token). \"procedure_run\" to report running a procedure page (needs uri + outcome); enough passing runs propose marking it verified"),
+                    "outcome": opt_str("\"pass\" or \"fail\" (kind=procedure_run)"),
+                    "note": opt_str("What happened when you ran the procedure (kind=procedure_run, optional)"),
+                    "summary": opt_str("Session summary text (kind=session_summary)"),
+                    "session_id": opt_str("Client session id (kind=session_summary, optional)"),
+                    "type": opt_str("New page without content: page type (default concept)"),
+                    "title": opt_str("New page without content: title (default: the slug)"),
                     "domain": opt_str("Optional domain tag (e.g. stocks, projects). Entity Identity Reform: domain is a categorization tag, not part of entity identity."),
-                    "method": str_prop("Inference method (e.g. llm_extraction)"),
+                    "method": opt_str("Inference method (e.g. llm_extraction). Default: agent"),
                     "model": opt_str("Model name/id used for the inference"),
                     "prompt_version": opt_str("Prompt version identifier"),
                     "claim_kind": opt_str("Claim kind (default: inference)"),
+                    "space": opt_str("Space the claim belongs to (default: your token's default space)"),
                     "evidence_capture_operation_ids": opt_str("Comma-separated capture operation ids backing this inference (omit for an unsupported/no-evidence proposal)"),
                 }),
-                &["operation_id", "subject", "predicate", "value", "method"],
+                &[],
             ),
         ),
     ];
@@ -686,6 +721,7 @@ pub fn call(server: &McpServer, name: &str, args: &Map<String, Value>) -> ToolRe
         // brain_* semantic tools (Phase C)
         "brain_status" => handlers::handle_brain_status(server, args),
         "brain_search" => handlers::handle_brain_search(server, args),
+        "brain_recall" => super::v2::handle_brain_recall(server, args),
         "brain_get" => handlers::handle_brain_get(server, args),
         "brain_capture" => handlers::handle_brain_capture(server, args),
         "brain_confirm" => handlers::handle_brain_confirm(server, args),

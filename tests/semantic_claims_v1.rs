@@ -45,6 +45,7 @@ fn stock_draft(
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from,
         valid_to,
+        space: None,
     }
 }
 
@@ -59,6 +60,7 @@ fn decision_draft() -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 

@@ -16,6 +16,9 @@ use crate::index_schema::IndexSchema;
 
 // ── Return types ──────────────────────────────────────────────────────────────
 
+/// Extra hits fetched beyond `top_k` so ties at the cut-off sort by slug.
+const TIE_BREAK_EXTRA: usize = 32;
+
 /// A single search result with BM25 score and optional highlighted excerpt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageRef {
@@ -219,7 +222,10 @@ pub fn search(
 
     let sc = options.search_config.clone();
     let has_confidence = is.try_field("confidence").is_some();
-    let collector = TopDocs::with_limit(options.top_k).tweak_score(
+    // Over-fetch so pages tied on score at the cut-off are ordered by slug
+    // rather than by where the index happened to store them (v2 P2.6: a
+    // rebuilt index must answer the same as the original).
+    let collector = TopDocs::with_limit(options.top_k.saturating_add(TIE_BREAK_EXTRA)).tweak_score(
         move |segment_reader: &tantivy::SegmentReader| {
             let status_col = segment_reader.fast_fields().str("status").ok().flatten();
             let conf_col = if has_confidence {
@@ -259,15 +265,21 @@ pub fn search(
 
     let f_confidence = is.try_field("confidence");
 
-    let mut results = Vec::new();
+    let mut loaded = Vec::with_capacity(top_docs.len());
     for (score, doc_addr) in top_docs {
         let doc: tantivy::TantivyDocument = searcher.doc(doc_addr)?;
-
         let slug = doc
             .get_first(f_slug)
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        loaded.push((score, slug, doc));
+    }
+    loaded.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    loaded.truncate(options.top_k);
+
+    let mut results = Vec::new();
+    for (score, slug, doc) in loaded {
         let title = doc
             .get_first(f_title)
             .and_then(|v| v.as_str())
@@ -529,11 +541,7 @@ pub fn search_all(
             Err(_) => continue,
         }
     }
-    all_results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    all_results.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.uri.cmp(&b.uri)));
     all_results.truncate(options.top_k);
 
     // Re-cap tags after merging

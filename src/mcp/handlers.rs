@@ -977,9 +977,26 @@ pub fn handle_brain_status(server: &McpServer, _args: &Map<String, Value>) -> To
     let claims = store
         .all_claims_current(head, chrono::Utc::now())
         .map_err(|e| format!("{e}"))?;
+    // v2 P0.3: count only claims in spaces the caller may read.
+    let active_claims = if server.claim_read_filter().is_none() {
+        claims.active.len()
+    } else {
+        let spaces = store.claim_spaces().map_err(|e| format!("{e}"))?;
+        claims
+            .active
+            .iter()
+            .filter(|c| {
+                let space = spaces
+                    .get(&c.claim_id)
+                    .map(String::as_str)
+                    .unwrap_or(crate::semantic::DEFAULT_CLAIM_SPACE);
+                server.can_read_claim_space(space)
+            })
+            .count()
+    };
     let payload = serde_json::json!({
         "ledger_head": head,
-        "active_claims": claims.active.len(),
+        "active_claims": active_claims,
         "schema_version": store.schema_version(),
         "status": "healthy",
     });
@@ -995,11 +1012,17 @@ pub fn handle_brain_search(server: &McpServer, args: &Map<String, Value>) -> Too
     let domain = arg_str(args, "domain");
     let top_k = arg_usize(args, "top_k").unwrap_or(10);
 
-    // Delegate to FTS5-backed search. The query is passed through verbatim —
-    // FTS5 (trigram tokenizer) handles its own tokenization, so lowercasing
-    // here would break phrase queries and is unnecessary.
+    // Delegate to FTS5-backed search. `search_claims` turns the query into
+    // literal terms itself (see `claim_query_plan`), so it is passed as is.
+    // v2 P0.3: never return claims from spaces the caller does not hold.
+    let spaces: Option<Vec<String>> = match (server.claim_read_filter(), arg_str(args, "space")) {
+        (None, None) => None,
+        (None, Some(one)) => Some(vec![one]),
+        (Some(granted), None) => Some(granted),
+        (Some(granted), Some(one)) => Some(granted.into_iter().filter(|s| *s == one).collect()),
+    };
     let hits = store
-        .search_claims(&query, domain.as_deref(), top_k)
+        .search_claims_in_spaces(&query, domain.as_deref(), spaces.as_deref(), top_k)
         .map_err(|e| format!("{e}"))?;
 
     let payload = serde_json::json!({
@@ -1011,6 +1034,7 @@ pub fn handle_brain_search(server: &McpServer, args: &Map<String, Value>) -> Too
             "predicate": h.predicate,
             "value": h.value,
             "domain": h.domain,
+            "space": h.space,
             "score": h.score,
         })).collect::<Vec<_>>(),
     });
@@ -1019,10 +1043,79 @@ pub fn handle_brain_search(server: &McpServer, args: &Map<String, Value>) -> Too
 }
 
 pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    // v2: `uri` reads one page (space already checked by `v2::prepare_args`).
+    if let Some(uri) = arg_str(args, "uri") {
+        let wiki = super::v2::page_wiki(server, &uri, arg_str(args, "wiki").as_deref())?;
+        let space = server.space_of_wiki(&wiki);
+        let engine = server.engine();
+        let read = ops::content_read(&engine, &uri, Some(&wiki), false, false)
+            .map_err(|e| format!("{e}"))?;
+        let ops::ContentReadResult::Page(content) = read else {
+            return Err(format!("{uri} is not a page"));
+        };
+        let mut payload = serde_json::json!({
+            "uri": uri,
+            "space": space,
+            "content": content,
+        });
+        // P1.5 (from semantic_get / wiki_content_read): pages linking here.
+        if arg_bool(args, "backlinks") || arg_bool(args, "with_backlinks") {
+            let (_entry, slug) = WikiUri::resolve(&uri, Some(&wiki), &engine.config)
+                .map_err(|e| format!("{e}"))?;
+            let links = ops::backlinks_for(&engine, &wiki, slug.as_str())
+                .map_err(|e| format!("{e}"))?;
+            payload["backlinks"] = serde_json::json!(
+                links
+                    .iter()
+                    .map(|l| serde_json::json!({
+                        "uri": format!("wiki://{wiki}/{}", l.slug),
+                        "title": l.title,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let s = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
+        return ok_text(s);
+    }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
-    let subject = arg_str_req(args, "subject")?;
+    // P1.5: one claim by id.
+    if let Some(id) = arg_str(args, "id") {
+        let claim_id = uuid::Uuid::parse_str(&id).map_err(|_| format!("'{id}' is not a claim id"))?;
+        let head = store.ledger_head().map_err(|e| format!("{e}"))?;
+        let claims = store
+            .all_claims_current(head, chrono::Utc::now())
+            .map_err(|e| format!("{e}"))?;
+        let spaces = store.claim_spaces().map_err(|e| format!("{e}"))?;
+        let space = spaces
+            .get(&claim_id)
+            .cloned()
+            .unwrap_or_else(|| crate::semantic::DEFAULT_CLAIM_SPACE.to_owned());
+        let found = claims
+            .active
+            .iter()
+            .find(|c| c.claim_id == claim_id)
+            .filter(|_| server.can_read_claim_space(&space))
+            .ok_or_else(|| format!("no current claim {id} in your spaces"))?;
+        let payload = serde_json::json!({
+            "claim_id": found.claim_id,
+            "subject": found.subject,
+            "predicate": found.predicate,
+            "value": found.value,
+            "domain": found.domain,
+            "space": space,
+            "kind": found.claim_kind,
+            "origin": format!("{:?}", found.origin),
+            "provenance": found.provenance_kind,
+            "entity_id": found.entity_id,
+            "confidence": found.confidence_basis_points as f64 / 10_000.0,
+        });
+        let s = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
+        return ok_text(s);
+    }
+    let subject = arg_str(args, "subject")
+        .ok_or_else(|| "one of id, subject or uri is required".to_owned())?;
     let domain_filter = arg_str(args, "domain");
 
     let head = store.ledger_head().map_err(|e| format!("{e}"))?;
@@ -1030,6 +1123,14 @@ pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHa
         .all_claims_current(head, chrono::Utc::now())
         .map_err(|e| format!("{e}"))?;
 
+    // v2 P0.3: keep only claims in spaces the caller may read.
+    let spaces = store.claim_spaces().map_err(|e| format!("{e}"))?;
+    let space_of = |id: &uuid::Uuid| {
+        spaces
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| crate::semantic::DEFAULT_CLAIM_SPACE.to_owned())
+    };
     let results: Vec<serde_json::Value> = claims
         .active
         .iter()
@@ -1039,7 +1140,7 @@ pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHa
             {
                 return false;
             }
-            c.subject == subject
+            c.subject == subject && server.can_read_claim_space(&space_of(&c.claim_id))
         })
         .map(|c| {
             serde_json::json!({
@@ -1048,6 +1149,7 @@ pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHa
                 "predicate": c.predicate,
                 "value": c.value,
                 "domain": c.domain,
+                "space": space_of(&c.claim_id),
                 "kind": c.claim_kind,
                 "origin": format!("{:?}", c.origin),
                 "provenance": c.provenance_kind,
@@ -1148,6 +1250,10 @@ pub fn handle_brain_ingest_source(
         return Err("source produced no content to ingest".to_owned());
     }
 
+    let ingest_space = match arg_str(args, "wiki") {
+        Some(wiki) => server.space_of_wiki(&wiki),
+        None => server.access().default_space.clone(),
+    };
     let ctx = server.brain_context(store)?;
     let mut captured = Vec::with_capacity(chunks.len());
     for (index, chunk) in chunks.iter().enumerate() {
@@ -1162,10 +1268,17 @@ pub fn handle_brain_ingest_source(
                 },
             )
             .map_err(|e| format!("{e}"))?;
+        // v2 P2.3: remember the chunk's space for brain_extract's outbound rule.
+        if let Some(inbox) = &server.page_inbox {
+            inbox
+                .record_capture_space(&ctx.client_id().to_string(), &chunk_operation_id, &ingest_space)
+                .map_err(|e| format!("{e}"))?;
+        }
         captured.push(serde_json::json!({
             "operation_id": chunk_operation_id,
             "event_seq": outcome.event.event_seq,
             "bytes": chunk.len(),
+            "space": ingest_space,
         }));
     }
 
@@ -1202,6 +1315,29 @@ pub fn handle_brain_extract(server: &McpServer, args: &Map<String, Value>) -> To
         .unwrap_or_else(|| crate::extraction::EXTRACTION_PROMPT_VERSION.to_owned());
 
     let ctx = server.brain_context(store)?;
+    // v2 P2.3: the chunk's space decides whether it may leave the server.
+    // Checked before anything is read or sent. Without a recorded space we
+    // cannot tell where the text came from (a chunk captured before P2.3,
+    // or an operation that was not a `brain_ingest_source` chunk), so only
+    // an admin may send it, as the default space.
+    let recorded = match &server.page_inbox {
+        Some(inbox) => inbox
+            .capture_space(&ctx.client_id().to_string(), &capture_operation_id)
+            .map_err(|e| format!("{e}"))?,
+        None => None,
+    };
+    let capture_space = match recorded {
+        Some(space) => space,
+        None if server.access().is_admin() => server.space_map().default_space().to_owned(),
+        None => {
+            return Err(format!(
+                "no space is recorded for '{capture_operation_id}': only chunks stored with \
+                 brain_ingest_source can be extracted (an admin token can extract older chunks)"
+            ));
+        }
+    };
+    server.require_space(&capture_space)?;
+    server.space_map().require_outbound(&capture_space)?;
     let rendition_bytes = store
         .read_capture(&ctx, &capture_operation_id)
         .map_err(|e| format!("{e}"))?;
@@ -1290,6 +1426,8 @@ pub fn handle_brain_extract(server: &McpServer, args: &Map<String, Value>) -> To
                         privacy_label: crate::semantic::PrivacyLabel::LocalOnly,
                         valid_from: None,
                         valid_to: None,
+                        // v2 P2.3: claims land in the chunk's space.
+                        space: Some(capture_space.clone()),
                     },
                 },
             )
@@ -1318,6 +1456,22 @@ pub fn handle_brain_extract(server: &McpServer, args: &Map<String, Value>) -> To
 // ── brain_* mutation handlers (Phase C Task C2) ──────────────────────────────
 
 pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    capture_claim(server, args, "user_assertion", 9_000)
+}
+
+/// Agent claim proposals through `brain_propose {utterance, ...}` (v2):
+/// the text is kept as evidence like a capture, but the claim is marked
+/// `agent_reported` with lower confidence, so it is not mistaken for the
+/// user's own words. The proposing token is recorded either way.
+pub const AGENT_CLAIM_KIND: &str = "agent_reported";
+const AGENT_CLAIM_CONFIDENCE: u16 = 7_000;
+
+fn capture_claim(
+    server: &McpServer,
+    args: &Map<String, Value>,
+    default_kind: &str,
+    confidence_basis_points: u16,
+) -> ToolHandlerResult {
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
@@ -1328,7 +1482,7 @@ pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> To
     let value_str = arg_str_req(args, "value")?;
     // Entity Identity Reform: domain is optional.
     let domain = arg_str(args, "domain");
-    let claim_kind = arg_str(args, "claim_kind").unwrap_or_else(|| "user_assertion".to_owned());
+    let claim_kind = arg_str(args, "claim_kind").unwrap_or_else(|| default_kind.to_owned());
 
     let value: serde_json::Value =
         serde_json::from_str(&value_str).unwrap_or(serde_json::Value::String(value_str));
@@ -1354,10 +1508,11 @@ pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> To
                     value,
                     claim_kind,
                     domain,
-                    confidence_basis_points: 9_000,
+                    confidence_basis_points,
                     privacy_label: crate::semantic::PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: arg_str(args, "space"),
                 },
             },
         )
@@ -1382,6 +1537,34 @@ pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> To
 /// at the store layer (`propose_inference` requires the `"propose"` client
 /// capability via `brain_context`).
 pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    // v2 P1.6: a session summary from a client hook.
+    if arg_str(args, "kind").as_deref() == Some("session_summary") {
+        return super::v2::handle_session_summary(server, args);
+    }
+    // v2 P2.1: a reported run of a procedure page.
+    if arg_str(args, "kind").as_deref() == Some("procedure_run") {
+        return super::v2::handle_procedure_run(server, args);
+    }
+    // v2 P0.4: `uri` (+ `content`) makes this a page proposal.
+    if args.contains_key("uri") {
+        return super::v2::handle_page_propose(server, args);
+    }
+    // v2 P0.2/P0.5: with the source text (`utterance`) this is a captured
+    // claim backed by that text as evidence, which another token can
+    // confirm. Without it, an inference that needs evidence ids.
+    if args.contains_key("utterance") {
+        // Only an admin may record a claim as the user's own words.
+        if arg_str(args, "claim_kind").as_deref() == Some("user_assertion")
+            && !server.access().is_admin()
+        {
+            return Err(
+                "claim_kind 'user_assertion' is reserved for the user's own words (admin only); \
+                 leave claim_kind out (defaults to 'agent_reported')"
+                    .to_owned(),
+            );
+        }
+        return capture_claim(server, args, AGENT_CLAIM_KIND, AGENT_CLAIM_CONFIDENCE);
+    }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
@@ -1391,7 +1574,8 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
     let value_str = arg_str_req(args, "value")?;
     // Entity Identity Reform: domain is optional.
     let domain = arg_str(args, "domain");
-    let method = arg_str_req(args, "method")?;
+    // v2: agents need not invent a method name.
+    let method = arg_str(args, "method").unwrap_or_else(|| "agent".to_owned());
     let claim_kind = arg_str(args, "claim_kind").unwrap_or_else(|| "inference".to_owned());
     let model = arg_str(args, "model");
     let prompt_version = arg_str(args, "prompt_version");
@@ -1429,6 +1613,7 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
                     privacy_label: crate::semantic::PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: arg_str(args, "space"),
                 },
             },
         )
@@ -1444,11 +1629,39 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
 }
 
 pub fn handle_brain_confirm(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    let decision = arg_str(args, "decision").unwrap_or_else(|| "approve".to_owned());
+    if decision != "approve" && decision != "reject" {
+        return Err(format!("decision must be approve or reject, not '{decision}'"));
+    }
+    // v2 P0.4/P0.5: approve or reject by `proposal_id` — a page proposal
+    // or a claim proposal made by any token.
+    if let Some(proposal_id) = arg_str(args, "proposal_id") {
+        if let Some(result) = super::v2::handle_page_confirm(server, &proposal_id, &decision) {
+            return result;
+        }
+        return super::v2::handle_claim_confirm(server, args, &proposal_id, &decision);
+    }
+    let Some(proposal_operation_id) = arg_str(args, "proposal_operation_id") else {
+        // No id: list what is waiting for approval.
+        return super::v2::handle_pending_list(server);
+    };
+    if decision != "approve" {
+        return Err("decision=reject needs proposal_id".to_owned());
+    }
+    // v2 P0.5: `proposal_operation_id` lives in the caller's own operation
+    // namespace, so this path can only ever confirm the caller's own
+    // proposal. Only an admin may do that.
+    if !server.access().is_admin() {
+        return Err(format!(
+            "token '{}' cannot confirm its own proposal ({proposal_operation_id}); another \
+             token with confirm must approve it by proposal_id (only an admin may confirm its own)",
+            server.access().name
+        ));
+    }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
     let operation_id = arg_str_req(args, "operation_id")?;
-    let proposal_operation_id = arg_str_req(args, "proposal_operation_id")?;
 
     let ctx = server.brain_context(store)?;
     let outcome = store

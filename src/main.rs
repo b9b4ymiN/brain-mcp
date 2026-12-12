@@ -4,8 +4,8 @@ use anyhow::Result;
 use clap::Parser;
 
 use llm_wiki::cli::{
-    Cli, Commands, ConfigAction, ContentAction, IndexAction, LogsAction, RecoveryAction,
-    SchemaAction, SpacesAction, WebAction,
+    BrainAction, Cli, Commands, ConfigAction, ContentAction, IndexAction, LogsAction, RecoveryAction,
+    SchemaAction, SpacesAction, TokenAction, WebAction,
 };
 use llm_wiki::config;
 use llm_wiki::engine::WikiEngine;
@@ -14,14 +14,19 @@ use llm_wiki::ops;
 use llm_wiki::search;
 
 fn global_config_path(cli_override: Option<&Path>) -> PathBuf {
-    if let Some(p) = cli_override {
-        return p.to_path_buf();
-    }
-    if let Ok(p) = std::env::var("LLM_WIKI_CONFIG") {
-        return PathBuf::from(p);
-    }
-    let home = config::home_dir();
-    PathBuf::from(home).join(".llm-wiki").join("config.toml")
+    let path = if let Some(p) = cli_override {
+        p.to_path_buf()
+    } else if let Ok(p) = std::env::var("LLM_WIKI_CONFIG") {
+        PathBuf::from(p)
+    } else {
+        let home = config::home_dir();
+        PathBuf::from(home).join(".llm-wiki").join("config.toml")
+    };
+    // The state dir is the config's directory, and the semantic store
+    // checks its root against an absolute parent, so a relative
+    // `--config state/config.toml` made every `recovery` command fail with
+    // "root must be a direct child of allowed parent". Make it absolute.
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 fn selected_wiki_paths(
@@ -42,11 +47,179 @@ fn selected_wiki_paths(
     Ok((wiki_name, repo_root, wiki_root))
 }
 
+/// `llm-wiki token ...` (v2 P0.1). Never writes a token to disk or logs.
+/// `llm-wiki brain ...` (v2 P2.2).
+fn run_brain_command(config_path: &Path, action: BrainAction) -> Result<()> {
+    match action {
+        BrainAction::ConsolidationReport {
+            no_ai,
+            max_ai_groups,
+            out,
+            format,
+        } => {
+            let manager = WikiEngine::build(config_path)?;
+            let (state_dir, provider_cfg, serve_cfg) = {
+                let engine = manager.state.read();
+                (
+                    engine.state_dir.clone(),
+                    engine.config.provider.clone(),
+                    engine.config.serve.clone(),
+                )
+            };
+            // the store checks that its root sits directly under state_dir,
+            // so both must be absolute (a relative --config would fail)
+            let state_dir = std::fs::canonicalize(&state_dir).unwrap_or(state_dir);
+            let semantic_root = state_dir.join("semantic-store");
+            if !semantic_root.join("store.marker.json").exists() {
+                anyhow::bail!("semantic store not found at {}", semantic_root.display());
+            }
+            let store = llm_wiki::semantic::SemanticStore::open(
+                &semantic_root,
+                llm_wiki::semantic::SemanticConfig::enabled_for(&state_dir),
+            )?;
+            let space_map = match serve_cfg.resolve_mcp_access_file() {
+                Some(path) => llm_wiki::access::AccessRegistry::load(&path)?
+                    .space_map()
+                    .clone(),
+                None => llm_wiki::access::SpaceMap::default(),
+            };
+            let provider = if no_ai {
+                None
+            } else {
+                llm_wiki::server::build_ai_provider(&provider_cfg, &state_dir)
+                    .map_err(|e| anyhow::anyhow!(e))?
+            };
+            let opts = llm_wiki::consolidation_report::RunOptions {
+                use_ai: !no_ai,
+                max_ai_groups,
+                now: chrono::Utc::now(),
+            };
+            let report =
+                llm_wiki::consolidation_report::run(&store, provider.as_deref(), &space_map, &opts)?;
+            let dir = out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join("reports").join("consolidation"));
+            std::fs::create_dir_all(&dir)?;
+            let stem = report.generated_at.format("%Y-%m-%dT%H%M%SZ").to_string();
+            let json_path = dir.join(format!("{stem}.json"));
+            let md_path = dir.join(format!("{stem}.md"));
+            std::fs::write(&json_path, serde_json::to_string_pretty(&report)?)?;
+            std::fs::write(&md_path, llm_wiki::consolidation_report::to_markdown(&report))?;
+            if is_json(&format) {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} claims checked, {} findings ({} from the AI). {}.",
+                    report.claims_checked,
+                    report.findings.len(),
+                    report.findings.iter().filter(|f| f.source == "ai").count(),
+                    report.writes
+                );
+                if report.ai.enabled {
+                    println!(
+                        "AI: {} calls; sent {:?}; skipped {:?}",
+                        report.ai.calls,
+                        report.ai.spaces_sent,
+                        report
+                            .ai
+                            .spaces_skipped
+                            .iter()
+                            .map(|s| s.space.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                println!("Report: {} and {}", md_path.display(), json_path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_token_command(action: TokenAction) -> Result<()> {
+    use llm_wiki::access;
+    let split = |raw: &str| -> Vec<String> {
+        raw.split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    match action {
+        TokenAction::New {
+            name,
+            scopes,
+            spaces,
+        } => {
+            access::validate_token_name(&name).map_err(anyhow::Error::msg)?;
+            let scopes: Vec<access::Scope> = split(&scopes)
+                .iter()
+                .map(|s| access::Scope::parse(s))
+                .collect::<std::result::Result<_, _>>()
+                .map_err(anyhow::Error::msg)?;
+            let spaces = split(&spaces);
+            for space in &spaces {
+                if space != "*" {
+                    access::validate_space_name(space).map_err(anyhow::Error::msg)?;
+                }
+            }
+            if scopes.is_empty() || spaces.is_empty() {
+                anyhow::bail!("--scopes and --spaces must not be empty");
+            }
+            let token = access::generate_token();
+            let block = access::render_token_block(
+                &name,
+                &access::token_sha256_hex(&token),
+                &scopes,
+                &spaces,
+            );
+            // Validate the block parses exactly as the server will read it.
+            access::AccessRegistry::from_toml(&block).map_err(anyhow::Error::msg)?;
+            println!("Token for '{name}' (shown once, give it to the client):\n");
+            println!("  {token}\n");
+            println!("Add this block to your MCP access file:\n");
+            print!("{block}");
+        }
+        TokenAction::Hash => {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let token = line.trim();
+            if token.is_empty() {
+                anyhow::bail!("no token on stdin");
+            }
+            println!("{}", access::token_sha256_hex(token));
+        }
+        TokenAction::Check { path } => {
+            let registry = access::AccessRegistry::load(&path)?;
+            println!(
+                "OK: {} token(s), {} enabled, default space '{}'",
+                registry.entries().count(),
+                registry.enabled_count(),
+                registry.default_space()
+            );
+            for entry in registry.entries() {
+                let scopes: Vec<&str> = entry.scopes.iter().map(|s| s.as_str()).collect();
+                println!(
+                    "  {}{}  scopes=[{}]  spaces=[{}]",
+                    entry.name,
+                    if entry.disabled { " (disabled)" } else { "" },
+                    scopes.join(","),
+                    entry.spaces.join(",")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config_path = global_config_path(cli.config.as_deref());
 
     let _log_guard = init_logging(&cli.command, &config_path);
+    // Only the server may delete an index built with another tokenizer.
+    llm_wiki::engine::set_rebuild_on_tokenizer_change(matches!(
+        cli.command,
+        Commands::Serve { .. }
+    ));
 
     match cli.command {
         // ── Spaces ────────────────────────────────────────────────────
@@ -731,8 +904,27 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let http_port = http
-                .and_then(|opt| opt.and_then(|s| s.trim_start_matches(':').parse::<u16>().ok()));
+            // A value that is not a port (e.g. `127.0.0.1:2901`) used to be
+            // dropped silently and the server came up without HTTP. Refuse it.
+            let http_port = match http.as_ref().and_then(|opt| opt.as_deref()) {
+                Some(raw) => match raw.trim_start_matches(':').parse::<u16>() {
+                    Ok(port) => Some(port),
+                    Err(_) => anyhow::bail!(
+                        "--http expects a port like :2901 or 2901, got '{raw}' \
+                         (the bind address comes from [serve] http_bind_address)"
+                    ),
+                },
+                None => None,
+            };
+            // A bare `--http` means "HTTP on the configured port"; it used
+            // to leave HTTP off unless `[serve] http = true`.
+            let http_port = match (http.as_ref(), http_port) {
+                (Some(None), None) => Some(config::load_global(&config_path)?.serve.http_port),
+                (_, p) => p,
+            };
+            if http_port == Some(0) {
+                anyhow::bail!("--http needs a port from 1 to 65535");
+            }
 
             let web_config = if web {
                 println!("Web UI: http://{web_bind}:{web_port}/");
@@ -916,6 +1108,8 @@ fn main() -> Result<()> {
         // common shape is `--output /data/backups/<date>` (under the data
         // volume) and an external cron copies the result onto the `/backups`
         // bind-mount for off-host rotation.
+        Commands::Token { action } => run_token_command(action)?,
+        Commands::Brain { action } => run_brain_command(&config_path, action)?,
         Commands::Recovery { action } => match action {
             RecoveryAction::Backup { output, format } => {
                 let (state_dir, semantic_root) = {
@@ -1099,9 +1293,61 @@ fn main() -> Result<()> {
                     &semantic_root,
                     llm_wiki::semantic::SemanticConfig::enabled_for(&state_dir),
                 )?;
-                let from_version = from.unwrap_or_else(|| store.schema_version());
-                let to_version = to.unwrap_or(llm_wiki::semantic::CURRENT_DISK_SCHEMA_VERSION);
-                let plan = store.plan_schema_upgrade(from_version, to_version)?;
+                // v2 P2.4: with no --from/--to, walk every version up to this
+                // binary's (a v3 store goes 3→4→5→6 in one command).
+                if !rollback && from.is_none() && to.is_none() {
+                    drop(store);
+                    let hops = llm_wiki::recovery::upgrade_chain(
+                        &semantic_root,
+                        llm_wiki::semantic::SemanticConfig::enabled_for(&state_dir),
+                        llm_wiki::semantic::CURRENT_DISK_SCHEMA_VERSION,
+                        dry_run,
+                    )?;
+                    if is_json(&format) {
+                        println!("{}", serde_json::to_string_pretty(&hops)?);
+                    } else if hops.is_empty() {
+                        println!(
+                            "Store is already at v{}; nothing to do",
+                            llm_wiki::semantic::CURRENT_DISK_SCHEMA_VERSION
+                        );
+                    } else {
+                        for hop in &hops {
+                            println!(
+                                "{} v{} → v{} (reversible: {})",
+                                if hop.applied { "Applied" } else { "Plan" },
+                                hop.from_version,
+                                hop.to_version,
+                                hop.plan.is_reversible()
+                            );
+                            for (i, step) in hop.plan.steps.iter().enumerate() {
+                                println!("  step {i}: {}", step.description);
+                            }
+                        }
+                        if dry_run {
+                            println!("--dry-run: leaving store untouched");
+                        } else {
+                            println!(
+                                "Each hop can be rolled back on its own: \
+                                 recovery upgrade --rollback --to <version>"
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                let (from_version, to_version, plan) = if rollback {
+                    // Rollback: the store is at `to` (default: its current
+                    // version) and goes back to `from` (default: to - 1).
+                    let to_version = to.unwrap_or_else(|| store.schema_version());
+                    let from_version = from.unwrap_or(to_version.saturating_sub(1));
+                    let plan = store.plan_schema_rollback(from_version, to_version)?;
+                    (from_version, to_version, plan)
+                } else {
+                    let from_version = from.unwrap_or_else(|| store.schema_version());
+                    let to_version =
+                        to.unwrap_or(llm_wiki::semantic::CURRENT_DISK_SCHEMA_VERSION);
+                    let plan = store.plan_schema_upgrade(from_version, to_version)?;
+                    (from_version, to_version, plan)
+                };
                 if is_json(&format) {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                 } else {

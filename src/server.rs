@@ -175,6 +175,9 @@ async fn serve_http(
         };
         tracing::info!(username_source, "console bootstrap credentials resolved");
     }
+    // Resolved before the Console so both share the live token registry
+    // (v2 P1.7: the Console edits it, `/mcp` reads it per request).
+    let mcp_auth = Arc::new(serve_cfg.resolve_mcp_auth()?);
     let console_api = match (resolved_creds, server.semantic_store.clone()) {
         (Some(creds), Some(store)) => {
             tracing::info!(
@@ -207,6 +210,12 @@ async fn serve_http(
                 )
                 .with_engine(engine.clone())
                 .with_subject_validator(subject_validator);
+                if let Some(inbox) = &server.page_inbox {
+                    state = state.with_page_inbox(inbox.clone());
+                }
+                if let Some(registry) = &mcp_auth.registry {
+                    state = state.with_access_registry(registry.clone());
+                }
                 if let Some(p) = &console_provider {
                     state = state.with_ai_provider(p.clone());
                 }
@@ -228,14 +237,28 @@ async fn serve_http(
         store: server.semantic_store.clone(),
     };
 
-    // Resolve MCP Bearer tokens. Empty + loopback = backward compat (no auth).
-    // Empty + public bind = fail-closed (resolve_mcp_tokens already errored).
-    let mcp_tokens = Arc::new(serve_cfg.resolve_mcp_tokens()?);
-    // `Some(layer)` only when tokens are configured; `None` keeps `/mcp` open
-    // (default loopback dev setup). `FromFnLayer` holds an `Arc`, so the
-    // later `.clone()` per branch is cheap.
-    let mcp_auth_layer =
-        (!mcp_tokens.is_empty()).then(|| crate::mcp::bearer_auth::layer(mcp_tokens.clone()));
+    // Resolve MCP auth (v2 P0.1): legacy BRAIN_MCP_TOKENS (owner) + token
+    // registry (scoped principals). Nothing configured + loopback = backward
+    // compat (no auth). Nothing configured + non-loopback bind = fail-closed
+    // (resolve_mcp_auth already errored).
+    // v2: the registry's space ↔ wiki map drives space checks in tools.
+    let server = match &mcp_auth.registry {
+        Some(registry) => server.with_space_map(registry.current().space_map().clone()),
+        None => server,
+    };
+    if let Some(registry) = &mcp_auth.registry {
+        tracing::info!(
+            tokens = registry.current().enabled_count(),
+            default_space = registry.current().default_space(),
+            "MCP token registry loaded"
+        );
+    }
+    // `Some(layer)` only when some auth is configured; `None` keeps `/mcp`
+    // open (default loopback dev setup). `FromFnLayer` holds an `Arc`, so
+    // the later `.clone()` per branch is cheap.
+    let mcp_auth_layer = mcp_auth
+        .is_configured()
+        .then(|| crate::mcp::bearer_auth::layer_with(mcp_auth.clone()));
 
     let router = if serve_cfg.mcp_stateful_mode {
         let service: StreamableHttpService<McpServer, LocalSessionManager> =
@@ -458,6 +481,32 @@ async fn run_web_supervisor(
 // ── serve (orchestration) ─────────────────────────────────────────────────────
 
 /// Start the wiki server — spawns stdio, HTTP, ACP, and watcher transports as configured.
+/// Build the AI provider from `[provider]` (used by `serve` and by the
+/// v2 P2.2 consolidation report). `Ok(None)` when the provider is not
+/// enabled.
+pub fn build_ai_provider(
+    provider_cfg: &crate::config::ProviderSection,
+    state_dir: &std::path::Path,
+) -> std::result::Result<Option<Arc<dyn crate::provider::AiProvider>>, String> {
+    let Some((cfg, compliance)) = provider_cfg.resolve().map_err(|e| format!("{e}"))? else {
+        return Ok(None);
+    };
+    let compliance_log_path = state_dir.join("provider_compliance.jsonl");
+    // `[provider] timeout_secs` (default 600) — found live 2026-07-19:
+    // the previous hardcoded 60 s `reqwest` client timeout was too
+    // short for `brain_extract` against reasoning models (a single
+    // ~4 KB chunk measured 119 s end-to-end against glm-4.6).
+    let provider_timeout = std::time::Duration::from_secs(provider_cfg.timeout_secs);
+    let adapter = crate::provider::ZaiHttpAdapter::with_timeout(
+        cfg,
+        compliance,
+        compliance_log_path,
+        provider_timeout,
+    )
+    .map_err(|e| format!("failed to construct AI provider adapter (compliance log unwritable?): {e}"))?;
+    Ok(Some(Arc::new(adapter)))
+}
+
 pub async fn serve(
     config_path: &std::path::Path,
     http_port: Option<u16>,
@@ -564,6 +613,16 @@ pub async fn serve(
     if let Some(store) = semantic_store {
         mcp_server = mcp_server.with_semantic_store(store);
     }
+    // v2 P0.4: page Inbox + audit log at state_dir/v2-pages.sqlite3.
+    match crate::page_inbox::PageInbox::open_in(&state_dir) {
+        Ok(inbox) => {
+            tracing::info!(path = %inbox.path().display(), "v2 page inbox opened");
+            mcp_server = mcp_server.with_page_inbox(Arc::new(inbox));
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to open v2 page inbox; agent page writes disabled");
+        }
+    }
     // Task F2.3: attach the per-source byte cap + per-client rate limiter to
     // the hot path. `serve()` is the only production constructor for McpServer
     // — every other entry point (tests, dev helpers) builds one without
@@ -606,6 +665,20 @@ pub async fn serve(
     // this needs to be configurable rather than a hardcoded constant.
     mcp_server = mcp_server.with_extraction_max_tokens(provider_cfg.extraction_max_tokens);
 
+    // v2: the stdio transport has no token, but the space rules (outbound,
+    // page_write, space → wiki) still come from the access file. HTTP
+    // replaces this per request with the live registry's map; stdio reads
+    // the file once at start, so a change made in the Console reaches
+    // stdio after a restart.
+    if let Some(path) = serve_cfg.resolve_mcp_access_file() {
+        // Fail closed like HTTP: with the file unreadable, stdio would fall
+        // back to the default rules (outbound allowed everywhere).
+        let registry = crate::access::AccessRegistry::load(&path).map_err(|e| {
+            anyhow::anyhow!("access file {} could not be loaded: {e}", path.display())
+        })?;
+        mcp_server = mcp_server.with_space_map(registry.space_map().clone());
+    }
+
     // Optional AI provider wiring for `brain_extract` / `brain_propose`
     // (Task D1, never previously wired into the `serve` entry point — the
     // two tools returned "AI provider not configured" on every deployment
@@ -613,36 +686,13 @@ pub async fn serve(
     // via `[provider] enabled = true`; a misconfiguration degrades to "no
     // provider" with a warning rather than failing the whole server, the
     // same pattern used above for a `SemanticStore::open` failure.
-    match provider_cfg.resolve() {
-        Ok(Some((cfg, compliance))) => {
-            let compliance_log_path = state_dir.join("provider_compliance.jsonl");
-            // `[provider] timeout_secs` (default 600) — found live 2026-07-19:
-            // the previous hardcoded 60 s `reqwest` client timeout was too
-            // short for `brain_extract` against reasoning models (a single
-            // ~4 KB chunk measured 119 s end-to-end against glm-4.6).
-            let provider_timeout = std::time::Duration::from_secs(provider_cfg.timeout_secs);
-            match crate::provider::ZaiHttpAdapter::with_timeout(
-                cfg,
-                compliance,
-                compliance_log_path,
-                provider_timeout,
-            ) {
-                Ok(adapter) => {
-                    let provider: Arc<dyn crate::provider::AiProvider> = Arc::new(adapter);
-                    mcp_server = mcp_server.with_ai_provider(provider.clone());
-                    tracing::info!(
-                        timeout_secs = provider_cfg.timeout_secs,
-                        "AI provider wired: brain_extract/brain_propose enabled"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "failed to construct AI provider adapter (compliance log unwritable?); \
-                         brain_extract/brain_propose remain disabled"
-                    );
-                }
-            }
+    match build_ai_provider(&provider_cfg, &state_dir) {
+        Ok(Some(provider)) => {
+            mcp_server = mcp_server.with_ai_provider(provider);
+            tracing::info!(
+                timeout_secs = provider_cfg.timeout_secs,
+                "AI provider wired: brain_extract/brain_propose enabled"
+            );
         }
         Ok(None) => {
             tracing::debug!("[provider] not enabled; brain_extract/brain_propose remain disabled");
@@ -650,7 +700,7 @@ pub async fn serve(
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "[provider] misconfigured; brain_extract/brain_propose remain disabled"
+                "[provider] misconfigured or adapter unavailable; brain_extract/brain_propose remain disabled"
             );
         }
     }

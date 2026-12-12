@@ -240,6 +240,7 @@ fn draft_with(subject: &str, predicate: &str, value: i64) -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 
@@ -306,6 +307,7 @@ fn seed_confirmed_as(
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     };
     store
         .capture(
@@ -612,6 +614,7 @@ fn split_entities_moves_claims_by_predicate() {
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )
@@ -641,6 +644,7 @@ fn split_entities_moves_claims_by_predicate() {
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )
@@ -741,6 +745,7 @@ fn split_entities_is_idempotent_on_operation_id() {
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )

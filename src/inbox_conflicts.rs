@@ -311,6 +311,7 @@ mod tests_detect {
             provenance_kind: "inference".to_string(),
             submitted_at: Utc::now(),
             event_seq: 1,
+            space: None,
         }
     }
 

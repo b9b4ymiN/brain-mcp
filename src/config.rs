@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,7 @@ pub struct IndexConfig {
     /// Tantivy index writer memory budget in megabytes (default: 50).
     #[serde(default = "default_memory_budget_mb")]
     pub memory_budget_mb: u32,
-    /// Tantivy tokenizer name (default: `"en_stem"`).
+    /// Tantivy tokenizer name (default: `"en_stem_th"`, Thai bigrams + en_stem; `"en_stem"` is the old English-only analyzer).
     #[serde(default = "default_tokenizer")]
     pub tokenizer: String,
 }
@@ -99,7 +99,7 @@ impl Default for IndexConfig {
             auto_rebuild: false,
             auto_recovery: true,
             memory_budget_mb: 50,
-            tokenizer: "en_stem".into(),
+            tokenizer: crate::thai_tokenizer::NAME.into(),
         }
     }
 }
@@ -320,6 +320,12 @@ pub struct ServeConfig {
     /// keep the legacy unauthenticated `/mcp` (backward compatible).
     #[serde(default = "default_mcp_bearer_tokens_env")]
     pub mcp_bearer_tokens_env: String,
+    /// Path to the v2 MCP token registry (TOML: named tokens, sha256 hashes,
+    /// scopes, spaces — see `crate::access`). The env var
+    /// `BRAIN_MCP_ACCESS_FILE` overrides this. Default: unset (no registry;
+    /// only legacy `mcp_bearer_tokens_env` tokens are accepted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_access_file: Option<PathBuf>,
     /// Seconds to keep completed MCP request stream caches for late resume requests (default: 60).
     #[serde(default = "default_mcp_completed_cache_ttl_secs")]
     pub mcp_completed_cache_ttl_secs: u64,
@@ -409,6 +415,7 @@ impl Default for ServeConfig {
             mcp_session_keep_alive_secs: default_mcp_session_keep_alive_secs(),
             mcp_init_timeout_secs: default_mcp_init_timeout_secs(),
             mcp_bearer_tokens_env: default_mcp_bearer_tokens_env(),
+            mcp_access_file: None,
             mcp_completed_cache_ttl_secs: default_mcp_completed_cache_ttl_secs(),
             mcp_tool_call_timeout_secs: default_mcp_tool_call_timeout_secs(),
             mcp_stateful_mode: default_mcp_stateful_mode(),
@@ -513,12 +520,7 @@ impl ServeConfig {
     /// start. Loopback deployments with no tokens return an empty Vec
     /// (backward compatible with the legacy unauthenticated `/mcp`).
     pub fn resolve_mcp_tokens(&self) -> anyhow::Result<Vec<String>> {
-        let raw = std::env::var(&self.mcp_bearer_tokens_env).unwrap_or_default();
-        let tokens: Vec<String> = raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let tokens = self.parse_mcp_tokens();
         if self.http_bind_all_interfaces && tokens.is_empty() {
             anyhow::bail!(
                 "public HTTP bind (http_bind_all_interfaces=true) requires at least one \
@@ -528,6 +530,90 @@ impl ServeConfig {
             );
         }
         Ok(tokens)
+    }
+
+    /// Legacy `BRAIN_MCP_TOKENS` entries, with no bind-address check (v2:
+    /// [`Self::resolve_mcp_auth`] checks legacy tokens and the registry
+    /// together, so a registry-only server may bind all interfaces).
+    fn parse_mcp_tokens(&self) -> Vec<String> {
+        std::env::var(&self.mcp_bearer_tokens_env)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// The IP the HTTP server will actually bind: `0.0.0.0` when
+    /// `http_bind_all_interfaces`, else `http_bind_address`, falling back to
+    /// `127.0.0.1` when that does not parse (same rule as `serve_http`).
+    pub fn effective_bind_ip(&self) -> std::net::IpAddr {
+        if self.http_bind_all_interfaces {
+            return std::net::IpAddr::from([0, 0, 0, 0]);
+        }
+        self.http_bind_address
+            .parse::<std::net::IpAddr>()
+            .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]))
+    }
+
+    /// Path of the v2 token registry: env `BRAIN_MCP_ACCESS_FILE` (when set
+    /// and non-empty) wins over `[serve] mcp_access_file`.
+    pub fn resolve_mcp_access_file(&self) -> Option<PathBuf> {
+        match std::env::var(crate::access::ACCESS_FILE_ENV) {
+            Ok(v) if !v.trim().is_empty() => Some(PathBuf::from(v.trim())),
+            _ => self.mcp_access_file.clone(),
+        }
+    }
+
+    /// Resolve everything `/mcp` authenticates with (v2 P0.1): legacy
+    /// `BRAIN_MCP_TOKENS` (→ owner) plus the token registry (→ scoped
+    /// principals).
+    ///
+    /// **Fail-closed:** when the effective bind address is not loopback
+    /// (either `http_bind_all_interfaces = true` or a non-loopback
+    /// `http_bind_address` such as `0.0.0.0` or a LAN IP) and no token of
+    /// either kind is configured, this errors and the server refuses to
+    /// start. Loopback with nothing configured stays open (backward
+    /// compatible local dev). A configured but unreadable/invalid registry
+    /// file is always an error.
+    pub fn resolve_mcp_auth(&self) -> anyhow::Result<crate::mcp::bearer_auth::McpAuth> {
+        let legacy_tokens = self.parse_mcp_tokens();
+        let registry = match self.resolve_mcp_access_file() {
+            Some(path) => Some(crate::access_live::LiveRegistry::new(
+                crate::access::AccessRegistry::load(&path)?,
+                Some(path),
+            )),
+            None => None,
+        };
+        let snapshot = registry.as_ref().map(|r| r.current());
+        let default_space = snapshot
+            .as_ref()
+            .map(|r| r.default_space().to_owned())
+            .unwrap_or_else(|| crate::access::DEFAULT_SPACE.to_owned());
+        let cf_access = match snapshot.as_ref().and_then(|r| r.cloudflare_access()) {
+            Some(cfg) => Some(std::sync::Arc::new(
+                crate::cf_access::CfAccessVerifier::new(cfg.clone())
+                    .map_err(|e| anyhow::anyhow!("cloudflare_access: {e}"))?,
+            )),
+            None => None,
+        };
+        let auth = crate::mcp::bearer_auth::McpAuth {
+            legacy_tokens,
+            registry,
+            default_space,
+            cf_access,
+        };
+        let ip = self.effective_bind_ip();
+        if !ip.is_loopback() && !auth.is_configured() {
+            anyhow::bail!(
+                "HTTP bind address {ip} is not loopback, but no MCP token is configured \
+                 (set env '{}' or a token registry via [serve] mcp_access_file / {}) — \
+                 refusing to start with an unauthenticated /mcp endpoint",
+                self.mcp_bearer_tokens_env,
+                crate::access::ACCESS_FILE_ENV
+            );
+        }
+        Ok(auth)
     }
 }
 
@@ -853,6 +939,10 @@ fn default_search_status() -> std::collections::HashMap<String, f32> {
         ("draft".into(), 0.8),
         ("archived".into(), 0.3),
         ("unknown".into(), 0.9),
+        // v2 P2.1: procedure lifecycle.
+        ("verified".into(), 1.2),
+        ("needs_review".into(), 0.6),
+        ("deprecated".into(), 0.2),
     ]
     .into_iter()
     .collect()
@@ -1078,7 +1168,7 @@ fn default_memory_budget_mb() -> u32 {
     50
 }
 fn default_tokenizer() -> String {
-    "en_stem".into()
+    crate::thai_tokenizer::NAME.into()
 }
 fn default_graph_format() -> String {
     "mermaid".into()
@@ -1336,6 +1426,10 @@ pub fn set_global_config_value(global: &mut GlobalConfig, key: &str, value: &str
         }
         "serve.mcp_stateful_mode" => global.serve.mcp_stateful_mode = value.parse()?,
         "serve.mcp_json_response" => global.serve.mcp_json_response = value.parse()?,
+        "serve.mcp_access_file" => {
+            global.serve.mcp_access_file =
+                (!value.trim().is_empty()).then(|| PathBuf::from(value.trim()))
+        }
         "serve.ingest_max_source_bytes" => {
             global.serve.ingest_max_source_bytes = value.parse()?;
         }
@@ -1425,6 +1519,12 @@ pub fn get_config_value(resolved: &ResolvedConfig, global: &GlobalConfig, key: &
         "serve.mcp_tool_call_timeout_secs" => global.serve.mcp_tool_call_timeout_secs.to_string(),
         "serve.mcp_stateful_mode" => global.serve.mcp_stateful_mode.to_string(),
         "serve.mcp_json_response" => global.serve.mcp_json_response.to_string(),
+        "serve.mcp_access_file" => global
+            .serve
+            .mcp_access_file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
         "serve.ingest_max_source_bytes" => resolved.serve.ingest_max_source_bytes.to_string(),
         "serve.ingest_max_sources_per_minute" => {
             resolved.serve.ingest_max_sources_per_minute.to_string()

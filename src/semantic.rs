@@ -99,7 +99,7 @@ const VALID_CLIENT_CAPABILITIES: &[&str] = &["confirm", "purge", "propose"];
 /// of an event has not changed (same `EventEnvelope` JSON shape), so events
 /// keep `schema_version: 1` to stay valid against the hash-locked
 /// `event-schema-v1.json` contract.
-pub const CURRENT_DISK_SCHEMA_VERSION: u8 = 5;
+pub const CURRENT_DISK_SCHEMA_VERSION: u8 = 6;
 /// Event wire-format version (unchanged since the schema was hash-locked in
 /// Task 0.2). Kept as a named constant rather than a literal so the next
 /// genuine wire break is a one-line change with a clear audit trail.
@@ -326,7 +326,78 @@ pub struct ClaimDraft {
     pub privacy_label: PrivacyLabel,
     pub valid_from: Option<DateTime<Utc>>,
     pub valid_to: Option<DateTime<Utc>>,
+    /// v2 P0.3: the space (`personal`, `company`, ...) this claim belongs
+    /// to. `None` means the store default (`personal`), which is also what
+    /// the v5→v6 migration assigns to every pre-existing claim. Skipped when
+    /// `None` so proposals written before v2 keep their exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
 }
+
+/// How a claim search query is run (v2 P1.3).
+///
+/// Cause of the reported "หุ้น does not find ถือหุ้น" bug, found by running
+/// it: the trigram index itself matches that substring (any term of three
+/// or more characters is found inside longer words). What failed was the
+/// query handling around it. The raw query went straight into FTS5 `MATCH`,
+/// so (1) a term shorter than three characters (`AI`, `JD`, `หา`, and Thai
+/// words with combining marks can be shorter than they look) has no trigram
+/// and silently matched nothing, and (2) punctuation was parsed as FTS5
+/// syntax: `brain-mcp` → "no such column: mcp", `owner:Best` → column
+/// filter, `c++` / `PTT.` → syntax error, all of which surfaced as zero
+/// results.
+///
+/// Now every whitespace-separated term is literal and all terms must match
+/// (AND). Terms of 3+ characters become quoted FTS5 phrases (any `"` is
+/// removed; a trailing `*` is dropped because trigram matching is already a
+/// substring match). Shorter terms filter subject, predicate, value and
+/// domain: an ASCII letters/digits term (`AI`, `JD`) must be a whole word,
+/// case-insensitive, so `ai` does not hit `brain`; any other short term
+/// (Thai) is a substring. FTS5 operators (`OR`, `NOT`, `NEAR`) are no longer
+/// interpreted.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ClaimQueryPlan {
+    /// FTS5 MATCH expression, if any term has 3+ characters.
+    pub fts: Option<String>,
+    /// Lowercased ASCII letters/digits terms shorter than 3 characters,
+    /// matched as whole words.
+    pub words: Vec<String>,
+    /// Other lowercased terms shorter than 3 characters, matched as
+    /// substrings.
+    pub substrings: Vec<String>,
+}
+
+impl ClaimQueryPlan {
+    fn is_empty(&self) -> bool {
+        self.fts.is_none() && self.words.is_empty() && self.substrings.is_empty()
+    }
+}
+
+/// Build the [`ClaimQueryPlan`] for a user query.
+pub fn claim_query_plan(query: &str) -> ClaimQueryPlan {
+    let mut phrases = Vec::new();
+    let mut words = Vec::new();
+    let mut substrings = Vec::new();
+    for raw in query.split_whitespace() {
+        let term: String = raw.trim_end_matches('*').chars().filter(|c| *c != '"').collect();
+        if term.is_empty() {
+            continue;
+        }
+        if term.chars().count() >= 3 {
+            phrases.push(format!("\"{term}\""));
+        } else if term.chars().all(|c| c.is_ascii_alphanumeric()) {
+            words.push(term.to_ascii_lowercase());
+        } else {
+            substrings.push(term.to_lowercase());
+        }
+    }
+    ClaimQueryPlan {
+        fts: (!phrases.is_empty()).then(|| phrases.join(" AND ")),
+        words,
+        substrings,
+    }
+}
+
 
 /// A single search result from FTS5-ranked claim search (`SemanticStore::search_claims`).
 /// `value` is rehydrated from the confirmation event payload (claim_status
@@ -338,8 +409,32 @@ pub struct ClaimSearchHit {
     pub predicate: String,
     pub value: Value,
     pub domain: String,
+    /// v2 P0.3: space the claim belongs to (`claim_status.space`).
+    #[serde(default = "default_claim_space")]
+    pub space: String,
     /// BM25 relevance score (lower = more relevant; FTS5 returns negatives).
     pub score: f64,
+    /// v2 P1.4: start of the claim's valid time, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<DateTime<Utc>>,
+    /// v2 P1.4: end (exclusive) of the claim's valid time, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<DateTime<Utc>>,
+}
+
+impl ClaimSearchHit {
+    /// True when the claim is valid at `at`: `valid_from <= at < valid_to`,
+    /// an open bound always passing.
+    pub fn valid_at(&self, at: DateTime<Utc>) -> bool {
+        self.valid_from.is_none_or(|f| f <= at) && self.valid_to.is_none_or(|t| at < t)
+    }
+}
+
+/// Space assigned to claims that carry none (v2 P0.3).
+pub const DEFAULT_CLAIM_SPACE: &str = crate::access::DEFAULT_SPACE;
+
+fn default_claim_space() -> String {
+    DEFAULT_CLAIM_SPACE.to_owned()
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -709,6 +804,22 @@ pub struct ProposalSummary {
     pub provenance_kind: String,
     pub submitted_at: DateTime<Utc>,
     pub event_seq: u64,
+    /// v2 P0.3: space the claim will land in once confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+}
+
+/// v2 P0.5: origin of a claim proposal (see
+/// [`SemanticStore::proposal_origin`]).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProposalOrigin {
+    pub proposal_id: Uuid,
+    pub proposer_client_id: Uuid,
+    /// Client label of the proposer (`token.<name>`, `owner`, ...).
+    pub proposer_label: Option<String>,
+    pub space: String,
+    /// `proposed` | `confirmed` | `rejected` ... (`None` if unknown).
+    pub status: Option<String>,
 }
 
 /// Human-readable evidence for the Inbox diff view (Task 5.1 "แสดง
@@ -1394,6 +1505,71 @@ impl SemanticStore {
             actor_id: self.marker.actor_id,
             client_id,
         })
+    }
+
+    /// Registers (or resolves) a client like `register_client_scoped`, then
+    /// makes its store-layer grants exactly `capabilities` (v2 P0.1).
+    ///
+    /// Used for clients whose grants come from an operator-controlled source
+    /// of truth — the MCP token registry — where editing a token's scopes
+    /// must take effect on the next call, including narrowing. Unlike
+    /// `register_client_scoped` (first-write-wins), this both grants and
+    /// revokes. The client identity (UUID) is stable across calls, so
+    /// idempotency scope survives scope edits.
+    pub fn sync_client_capabilities(
+        &self,
+        label: &str,
+        capabilities: &[&str],
+    ) -> Result<TrustedContext> {
+        let context = self.register_client_scoped(label, capabilities)?;
+        let _maintenance = self.coordinator.maintenance.read();
+        let _writer = self.coordinator.writer.lock();
+        let mut connection = open_connection(&self.root)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let active = ActiveTransaction::new(&self.coordinator);
+        let client_id = context.client_id.to_string();
+        let current: Vec<String> = {
+            let mut statement = transaction
+                .prepare("SELECT capability FROM client_capabilities WHERE client_id=?1")
+                .map_err(database_error)?;
+            let rows = statement
+                .query_map([&client_id], |row| row.get::<_, String>(0))
+                .map_err(database_error)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(database_error)?
+        };
+        let mut changed = false;
+        for existing in &current {
+            if !capabilities.contains(&existing.as_str()) {
+                transaction
+                    .execute(
+                        "DELETE FROM client_capabilities WHERE client_id=?1 AND capability=?2",
+                        params![client_id, existing],
+                    )
+                    .map_err(database_error)?;
+                changed = true;
+            }
+        }
+        for wanted in capabilities {
+            if !current.iter().any(|c| c == wanted) {
+                transaction
+                    .execute(
+                        "INSERT INTO client_capabilities(client_id,capability,granted_at) VALUES (?1,?2,?3)",
+                        params![client_id, wanted, self.clock.now().to_rfc3339()],
+                    )
+                    .map_err(database_error)?;
+                changed = true;
+            }
+        }
+        if changed {
+            transaction.commit().map_err(database_error)?;
+        } else {
+            transaction.rollback().map_err(database_error)?;
+        }
+        drop(active);
+        Ok(context)
     }
 
     /// Snapshots the store into a fresh sibling root under the same allowed
@@ -2170,7 +2346,7 @@ impl SemanticStore {
     ) -> Result<crate::recovery::SchemaUpgradePlan> {
         if !schema_upgrade_path_exists(from, to) {
             return Err(SemanticError::CorruptLedger(format!(
-                "unsupported schema upgrade path: {from} → {to} (supported paths: 2→3, 3→4, 4→5)"
+                "unsupported schema upgrade path: {from} → {to} (supported paths: 2→3, 3→4, 4→5, 5→6)"
             )));
         }
         // Sanity: the plan's `from` must equal the live marker version, since
@@ -2185,6 +2361,40 @@ impl SemanticStore {
                 self.marker.schema_version
             )));
         }
+        Self::schema_plan_for(from, to)
+    }
+
+    /// Plan the reversal of an applied `from → to` upgrade: the store must
+    /// be at `to` now (checked against the on-disk marker, which
+    /// `execute_schema_upgrade` rewrites). Feed the result to
+    /// [`Self::rollback_schema_upgrade`]. Used by
+    /// `llm-wiki recovery upgrade --rollback`, which could not plan a
+    /// rollback before because [`Self::plan_schema_upgrade`] insists the
+    /// store is at `from`.
+    pub fn plan_schema_rollback(
+        &self,
+        from: u8,
+        to: u8,
+    ) -> Result<crate::recovery::SchemaUpgradePlan> {
+        if !schema_upgrade_path_exists(from, to) {
+            return Err(SemanticError::CorruptLedger(format!(
+                "unsupported schema upgrade path: {from} → {to} (supported paths: 2→3, 3→4, 4→5, 5→6)"
+            )));
+        }
+        let live = read_marker(&self.root)
+            .map(|m| m.schema_version)
+            .unwrap_or(self.marker.schema_version);
+        if live != to {
+            return Err(SemanticError::CorruptLedger(format!(
+                "rollback of {from} → {to} needs the store at schema_version {to}, but it is at {live}"
+            )));
+        }
+        Self::schema_plan_for(from, to)
+    }
+
+    /// The plan for one `from → to` hop, without checking the live marker
+    /// (used to list later hops in a dry run of an upgrade chain).
+    pub fn schema_plan_for(from: u8, to: u8) -> Result<crate::recovery::SchemaUpgradePlan> {
         Ok(crate::recovery::SchemaUpgradePlan {
             steps: match (from, to) {
                 (2, 3) => vec![crate::recovery::UpgradeStep {
@@ -2207,6 +2417,15 @@ impl SemanticStore {
                          over claim_status), install claim_status_ai/_ad/_au sync triggers, and \
                          backfill the index from existing rows. Reversible: drop the triggers + \
                          FTS table + value_flat column."
+                    )
+                        .to_owned(),
+                    reversible: true,
+                }],
+                (5, 6) => vec![crate::recovery::UpgradeStep {
+                    description: (
+                        "v2 spaces: add space column to claim_status (every existing claim \
+                         gets space='personal') and index it. Reversible: drop the index \
+                         and the column."
                     )
                         .to_owned(),
                     reversible: true,
@@ -2571,6 +2790,13 @@ impl SemanticStore {
             bytes.ok_or_else(|| SemanticError::MissingDependency(operation_id.to_owned()))?;
         let outcome: MutationOutcome =
             serde_json::from_slice(&bytes).map_err(serialization_error)?;
+        // Only a captured source is a "capture". Without this check an
+        // operation id of a claim proposal (same client) would decrypt the
+        // proposal, which may sit in a space whose content must not leave
+        // the server.
+        if outcome.event.event_type != "source_captured" {
+            return Err(SemanticError::MissingDependency(operation_id.to_owned()));
+        }
         decrypt_object(&connection, &self.root, &outcome.event.payload.object_id)
     }
 
@@ -4090,10 +4316,12 @@ impl SemanticStore {
     /// Full-text search over confirmed, active claims using the FTS5 index.
     /// Returns claims ranked by BM25 relevance to the query.
     ///
-    /// The query is run as a trigram phrase/substring query by default; FTS5
-    /// MATCH syntax also supports prefix (`rein*`), phrase (`"exact match"`),
-    /// and boolean (AND/OR) operators. Column weights (subject=10, predicate=5,
-    /// value_flat=1, domain=2) favor subject matches.
+    /// Every word must match (AND). The query is not passed through as FTS5
+    /// syntax: words of 3+ characters become quoted trigram phrases (so a
+    /// Thai word matches as a substring) and shorter ones a LIKE filter, so
+    /// FTS5 operators (`OR`, `NOT`, `NEAR`, `*`) are treated as plain text.
+    /// Column weights (subject=10, predicate=5, value_flat=1, domain=2) favor
+    /// subject matches.
     ///
     /// `value` is rehydrated from the confirmation event payload via the same
     /// path as `claims_current` (confirmed_event_seq → events.object_id →
@@ -4105,6 +4333,23 @@ impl SemanticStore {
         domain: Option<&str>,
         top_k: usize,
     ) -> Result<Vec<ClaimSearchHit>> {
+        self.search_claims_in_spaces(query, domain, None, top_k)
+    }
+
+    /// v2 P0.3: [`Self::search_claims`] restricted to `spaces` (None = every
+    /// space). The filter runs inside the SQL query, before `LIMIT`, so a
+    /// token never sees another space's claims and never loses its own
+    /// results to them. `Some(&[])` matches nothing.
+    pub fn search_claims_in_spaces(
+        &self,
+        query: &str,
+        domain: Option<&str>,
+        spaces: Option<&[String]>,
+        top_k: usize,
+    ) -> Result<Vec<ClaimSearchHit>> {
+        if matches!(spaces, Some(list) if list.is_empty()) {
+            return Ok(Vec::new());
+        }
         // Mirror all_claims_current's TOCTOU-safe single-transaction read.
         let mut raw_connection = open_connection(&self.root)?;
         let transaction = raw_connection
@@ -4112,46 +4357,90 @@ impl SemanticStore {
             .map_err(database_error)?;
         let connection = &transaction;
 
-        // FTS5 MATCH + active-row filter + optional domain filter.
+        // v2 P1.3: the query is no longer passed to MATCH verbatim. See
+        // [`claim_query_plan`] for why; terms of 3+ characters become quoted
+        // trigram phrases, shorter terms a substring filter.
+        let plan = claim_query_plan(query);
+        if plan.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+        // FTS5 MATCH + active-row filter + optional domain / space filters.
         // JOIN on rowid (the FTS content_rowid is claim_status's implicit
         // INTEGER rowid, NOT the TEXT claim_id — see run_fts5_forward).
         // BM25 column weights: subject=10, predicate=5, value_flat=1, domain=2.
-        let mut stmt = if let Some(_d) = domain {
-            connection
-                .prepare(
+        let mut sql = match &plan.fts {
+            Some(expr) => {
+                bind.push(rusqlite::types::Value::Text(expr.clone()));
+                String::from(
                     "SELECT fts.rowid,
-                            cs.claim_id, cs.subject, cs.predicate, cs.domain,
-                            cs.confirmed_event_seq,
-                            bm25(claim_search_fts, 10.0, 5.0, 1.0, 2.0) AS score
-                     FROM claim_search_fts fts
-                     JOIN claim_status cs ON cs.rowid = fts.rowid
-                     WHERE claim_search_fts MATCH ?1
-                       AND cs.superseded_by_event_seq IS NULL
-                       AND cs.retracted_at_event_seq IS NULL
-                       AND cs.domain = ?2
-                     ORDER BY score ASC
-                     LIMIT ?3",
+                    cs.claim_id, cs.subject, cs.predicate, cs.domain,
+                    cs.confirmed_event_seq,
+                    bm25(claim_search_fts, 10.0, 5.0, 1.0, 2.0) AS score,
+                    cs.space
+             FROM claim_search_fts fts
+             JOIN claim_status cs ON cs.rowid = fts.rowid
+             WHERE claim_search_fts MATCH ?
+               AND cs.superseded_by_event_seq IS NULL
+               AND cs.retracted_at_event_seq IS NULL",
                 )
-                .map_err(database_error)?
-        } else {
-            connection
-                .prepare(
-                    "SELECT fts.rowid,
-                            cs.claim_id, cs.subject, cs.predicate, cs.domain,
-                            cs.confirmed_event_seq,
-                            bm25(claim_search_fts, 10.0, 5.0, 1.0, 2.0) AS score
-                     FROM claim_search_fts fts
-                     JOIN claim_status cs ON cs.rowid = fts.rowid
-                     WHERE claim_search_fts MATCH ?1
-                       AND cs.superseded_by_event_seq IS NULL
-                       AND cs.retracted_at_event_seq IS NULL
-                     ORDER BY score ASC
-                     LIMIT ?2",
-                )
-                .map_err(database_error)?
+            }
+            // Only short terms: no trigram can match them, scan the active
+            // rows with the substring filter below. Score 0 for all; newest
+            // confirmation first.
+            None => String::from(
+                "SELECT cs.rowid,
+                    cs.claim_id, cs.subject, cs.predicate, cs.domain,
+                    cs.confirmed_event_seq,
+                    0.0 AS score,
+                    cs.space
+             FROM claim_status cs
+             WHERE cs.superseded_by_event_seq IS NULL
+               AND cs.retracted_at_event_seq IS NULL",
+            ),
         };
-        let rows: Vec<(i64, String, String, String, String, i64, f64)> = if let Some(d) = domain {
-            stmt.query_map(params![query, d, top_k as i64], |row| {
+        for word in &plan.words {
+            let pattern = format!("*[^a-z0-9]{word}[^a-z0-9]*");
+            sql.push_str(
+                " AND ((' ' || lower(cs.subject) || ' ') GLOB ?1x \
+                 OR (' ' || lower(cs.predicate) || ' ') GLOB ?1x \
+                 OR (' ' || lower(cs.value_flat) || ' ') GLOB ?1x \
+                 OR (' ' || lower(cs.domain) || ' ') GLOB ?1x)"
+                    .replace("?1x", "?")
+                    .as_str(),
+            );
+            for _ in 0..4 {
+                bind.push(rusqlite::types::Value::Text(pattern.clone()));
+            }
+        }
+        for term in &plan.substrings {
+            sql.push_str(
+                " AND (instr(lower(cs.subject), ?1x) > 0 OR instr(lower(cs.predicate), ?1x) > 0 \
+                 OR instr(lower(cs.value_flat), ?1x) > 0 OR instr(lower(cs.domain), ?1x) > 0)"
+                    .replace("?1x", "?")
+                    .as_str(),
+            );
+            for _ in 0..4 {
+                bind.push(rusqlite::types::Value::Text(term.clone()));
+            }
+        }
+        if let Some(d) = domain {
+            sql.push_str(" AND cs.domain = ?");
+            bind.push(rusqlite::types::Value::Text(d.to_owned()));
+        }
+        if let Some(list) = spaces {
+            sql.push_str(" AND cs.space IN (");
+            sql.push_str(&vec!["?"; list.len()].join(","));
+            sql.push(')');
+            for space in list {
+                bind.push(rusqlite::types::Value::Text(space.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY score ASC, cs.confirmed_event_seq DESC LIMIT ?");
+        bind.push(rusqlite::types::Value::Integer(top_k as i64));
+        let mut stmt = connection.prepare(&sql).map_err(database_error)?;
+        let rows: Vec<(i64, String, String, String, String, i64, f64, String)> = stmt
+            .query_map(rusqlite::params_from_iter(bind.iter()), |row| {
                 Ok((
                     row.get::<_, i64>(0)?,    // fts.rowid (unused, but selected for debugging)
                     row.get::<_, String>(1)?, // claim_id
@@ -4160,27 +4449,12 @@ impl SemanticStore {
                     row.get::<_, String>(4)?, // domain
                     row.get::<_, i64>(5)?,    // confirmed_event_seq
                     row.get::<_, f64>(6)?,    // score
+                    row.get::<_, String>(7)?, // space
                 ))
             })
             .map_err(database_error)?
             .filter_map(|r| r.ok())
-            .collect()
-        } else {
-            stmt.query_map(params![query, top_k as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, f64>(6)?,
-                ))
-            })
-            .map_err(database_error)?
-            .filter_map(|r| r.ok())
-            .collect()
-        };
+            .collect();
         drop(stmt);
 
         // Rehydrate value from the confirmation event payload for each hit,
@@ -4188,7 +4462,9 @@ impl SemanticStore {
         // confirmed_event_seq → events.object_id → decrypt_object →
         // ConfirmationObject.claim.value.
         let mut hits = Vec::with_capacity(rows.len());
-        for (_rowid, claim_id_str, subject, predicate, domain_val, confirmed_seq, score) in rows {
+        for (_rowid, claim_id_str, subject, predicate, domain_val, confirmed_seq, score, space) in
+            rows
+        {
             let claim_id = Uuid::parse_str(&claim_id_str).map_err(|_| {
                 SemanticError::CorruptLedger(format!("claim_id not a UUID: {claim_id_str}"))
             })?;
@@ -4208,10 +4484,101 @@ impl SemanticStore {
                 predicate,
                 value: object.claim.value,
                 domain: domain_val,
+                space,
                 score,
+                valid_from: object.claim.valid_from,
+                valid_to: object.claim.valid_to,
             });
         }
         Ok(hits)
+    }
+
+    /// v2 P0.3: `claim_id → space` for every claim in `claim_status`. Used
+    /// by the MCP layer to keep a token's reads inside its granted spaces.
+    pub fn claim_spaces(&self) -> Result<std::collections::HashMap<Uuid, String>> {
+        let connection = open_connection(&self.root)?;
+        let mut stmt = connection
+            .prepare("SELECT claim_id, space FROM claim_status")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(database_error)?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, space) = row.map_err(database_error)?;
+            if let Ok(id) = Uuid::parse_str(&id) {
+                out.insert(id, space);
+            }
+        }
+        Ok(out)
+    }
+
+    /// v2 P0.5: who proposed `proposal_id`, its space and status. `None`
+    /// when no claim proposal has that id. Used to refuse a token
+    /// confirming its own proposal.
+    pub fn proposal_origin(&self, proposal_id: Uuid) -> Result<Option<ProposalOrigin>> {
+        let connection = open_connection(&self.root)?;
+        let (proposal, event_seq, _) = match resolve_proposal_by_id(
+            &connection,
+            &self.root,
+            self.marker.owner_id,
+            proposal_id,
+        ) {
+            Ok(found) => found,
+            Err(SemanticError::MissingDependency(_)) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        let seq = i64::try_from(event_seq)
+            .map_err(|_| SemanticError::CorruptLedger("event sequence overflow".to_owned()))?;
+        let event_json: Vec<u8> = connection
+            .query_row(
+                "SELECT event_json FROM events WHERE owner_id=?1 AND event_seq=?2",
+                params![self.marker.owner_id.to_string(), seq],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        let envelope: EventEnvelope =
+            serde_json::from_slice(&event_json).map_err(serialization_error)?;
+        let proposer_label: Option<String> = connection
+            .query_row(
+                "SELECT label FROM clients WHERE client_id=?1",
+                [envelope.client_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        let status: Option<String> = connection
+            .query_row(
+                "SELECT status FROM proposal_status WHERE proposal_id=?1",
+                [proposal_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        Ok(Some(ProposalOrigin {
+            proposal_id,
+            proposer_client_id: envelope.client_id,
+            proposer_label,
+            space: proposal.draft.space.unwrap_or_else(default_claim_space),
+            status,
+        }))
+    }
+
+    /// v2 P0.3: per-space claim counts (`space → rows`), active or not.
+    pub fn claim_space_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        let connection = open_connection(&self.root)?;
+        let mut stmt = connection
+            .prepare("SELECT space, COUNT(*) FROM claim_status GROUP BY space")
+            .map_err(database_error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(database_error)?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let (space, count) = row.map_err(database_error)?;
+            out.insert(space, count as u64);
+        }
+        Ok(out)
     }
 
     /// Lists every proposal still awaiting review (Task 5.1 Inbox). Owner
@@ -4269,6 +4636,12 @@ impl SemanticStore {
                 provenance_kind: proposal.provenance.kind().to_owned(),
                 submitted_at: envelope.recorded_at,
                 event_seq,
+                space: Some(
+                    proposal
+                        .draft
+                        .space
+                        .unwrap_or_else(default_claim_space),
+                ),
             });
         }
         Ok(summaries)
@@ -6640,8 +7013,12 @@ fn initialize_schema(
                -- run_fts5_forward's v4→v5 migration. Defaults to '' so legacy
                -- INSERTs that omit it still work (the migration cannot decrypt
                -- event payloads to populate it for pre-existing rows).
-               value_flat TEXT NOT NULL DEFAULT ''
+               value_flat TEXT NOT NULL DEFAULT '',
+               -- v2 P0.3 (schema v6): space the claim belongs to. Mirrors the
+               -- column added by run_space_forward's v5→v6 migration.
+               space TEXT NOT NULL DEFAULT 'personal'
              );
+             CREATE INDEX claim_status_space ON claim_status(space);
              -- Task 2.2 entity model (ADR Decision 3, Entity Identity Reform
              -- v4). One stable UUIDv7 per canonical_subject — domain is no
              -- longer part of entity identity (Wikidata pattern). Rename
@@ -6926,7 +7303,7 @@ enum GateBehavior {
 /// "genuinely unsupported version" (no path) — both still fail closed, but
 /// the error message differs so an operator sees the actionable next step.
 fn schema_upgrade_path_exists(from: u8, to: u8) -> bool {
-    matches!((from, to), (2, 3) | (3, 4) | (4, 5))
+    matches!((from, to), (2, 3) | (3, 4) | (4, 5) | (5, 6))
 }
 
 /// Transitive reachability: can `from` eventually reach `to` via a chain of
@@ -6985,6 +7362,11 @@ fn run_upgrade_step_forward(
     // FTS5 Task 4: the v4→v5 migration (FTS5 table + value_flat + triggers).
     if (from_version, to_version) == (4, 5) && forward_index == 0 {
         run_fts5_forward(transaction)?;
+    }
+
+    // v2 P0.3: the v5→v6 migration (claim_status.space).
+    if (from_version, to_version) == (5, 6) && forward_index == 0 {
+        run_space_forward(transaction)?;
     }
 
     // Audit-trail row: records which step ran, against which version pair,
@@ -7503,6 +7885,67 @@ fn run_fts5_reverse(transaction: &Transaction<'_>) -> Result<()> {
 /// after rollback sees no leftover `upgrade_step_*_to_v3` rows). The
 /// per-step description is matched so a future multi-step plan's audit
 /// rows are wiped in reverse order.
+/// v2 P0.3 forward migration (v5 → v6): every claim gets a space. Existing
+/// rows take the column default `personal`. The row count is checked before
+/// and after so a migration can never drop or duplicate claims.
+fn run_space_forward(transaction: &Transaction) -> Result<()> {
+    let before: i64 = transaction
+        .query_row("SELECT COUNT(*) FROM claim_status", [], |row| row.get(0))
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "ALTER TABLE claim_status ADD COLUMN space TEXT NOT NULL DEFAULT 'personal'",
+            [],
+        )
+        .map_err(database_error)?;
+    transaction
+        .execute(
+            "CREATE INDEX IF NOT EXISTS claim_status_space ON claim_status(space)",
+            [],
+        )
+        .map_err(database_error)?;
+    let (after, missing): (i64, i64) = transaction
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN space IS NULL OR space = '' THEN 1 ELSE 0 END), 0) FROM claim_status",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(database_error)?;
+    if before != after || missing != 0 {
+        return Err(SemanticError::CorruptLedger(format!(
+            "v5→v6 space migration check failed: rows before={before} after={after} without space={missing}"
+        )));
+    }
+    Ok(())
+}
+
+/// v2 P0.3 reverse migration (v6 → v5): drop the index, then the column.
+fn run_space_reverse(transaction: &Transaction) -> Result<()> {
+    // Dropping the column loses every claim's space, and a later 5→6 upgrade
+    // would put them all in `personal`, readable by personal-only tokens.
+    // Only allow the rollback while every claim is still `personal`.
+    let other: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM claim_status WHERE space <> 'personal'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if other > 0 {
+        return Err(SemanticError::InvalidTransition(format!(
+            "rollback v6 → v5 refused: {other} claim(s) are in a space other than 'personal' \
+             and would lose it (restore the pre-upgrade backup instead)"
+        )));
+    }
+    transaction
+        .execute("DROP INDEX IF EXISTS claim_status_space", [])
+        .map_err(database_error)?;
+    transaction
+        .execute("ALTER TABLE claim_status DROP COLUMN space", [])
+        .map_err(database_error)?;
+    Ok(())
+}
+
 fn run_upgrade_step_reverse(
     transaction: &Transaction,
     from_version: u8,
@@ -7525,6 +7968,11 @@ fn run_upgrade_step_reverse(
     // FTS5 Task 5: reverse the v4→v5 migration (drop triggers + FTS + value_flat).
     if (from_version, to_version) == (4, 5) && forward_index == 0 {
         run_fts5_reverse(transaction)?;
+    }
+
+    // v2 P0.3: reverse the v5→v6 migration.
+    if (from_version, to_version) == (5, 6) && forward_index == 0 {
+        run_space_reverse(transaction)?;
     }
 
     let audit_key = format!("upgrade_step_{forward_index}_to_v{to_version}");
@@ -7663,6 +8111,9 @@ fn validate_claim_draft(draft: &ClaimDraft) -> Result<()> {
     // emptiness — it is a categorization tag, not an identity key. A
     // whitespace-only or None domain is stored as "" via unwrap_or_default()
     // in build_confirmation_material (claim_status.domain is TEXT NOT NULL).
+    if let Some(space) = &draft.space {
+        crate::access::validate_space_name(space).map_err(SemanticError::InvalidClaim)?;
+    }
     if draft.confidence_basis_points > 10_000 {
         return Err(SemanticError::InvalidClaim(
             "confidence_basis_points must be between 0 and 10000".to_owned(),
@@ -7996,7 +8447,9 @@ fn build_confirmation_material(
         privacy_label,
         valid_from,
         valid_to,
+        space,
     } = proposal.draft;
+    let space_for_claim = space.unwrap_or_else(default_claim_space);
     // FTS5: compute value_flat so newly-confirmed claims are searchable by
     // value terms. Computed here (before `value` is moved into
     // ConfirmationObject below) because flatten_json borrows it.
@@ -8048,8 +8501,8 @@ fn build_confirmation_material(
     // v4→v5 migration / fresh-store DDL), keeping the write path single-site.
     transaction
         .execute(
-            "INSERT INTO claim_status(claim_id,domain,subject,predicate,confirmed_event_seq,superseded_by_event_seq,retracted_at_event_seq,entity_id,value_flat) VALUES (?1,?2,?3,?4,?5,NULL,NULL,?6,?7)",
-            params![claim_id.to_string(), domain_for_claim, subject, predicate, identity.event_seq as i64, entity_id.to_string(), value_flat],
+            "INSERT INTO claim_status(claim_id,domain,subject,predicate,confirmed_event_seq,superseded_by_event_seq,retracted_at_event_seq,entity_id,value_flat,space) VALUES (?1,?2,?3,?4,?5,NULL,NULL,?6,?7,?8)",
+            params![claim_id.to_string(), domain_for_claim, subject, predicate, identity.event_seq as i64, entity_id.to_string(), value_flat, space_for_claim],
         )
         .map_err(database_error)?;
     for superseded_id in &superseded_claim_ids {

@@ -8,6 +8,8 @@ Git-backed knowledge engine สำหรับ agent ที่คุยผ่า
 - `semantic` - ความรู้แบบ declarative เช่น concept, entity, source, project, decision
 - `procedure` - runbook ที่ execute ได้และต้องมี verification
 
+> **v2:** token ต่อ agent, spaces, Inbox, Thai search, `brain_recall` — อ่านวิธีอัปเกรดและ deploy ที่ [docs/v2/README.md](docs/v2/README.md)
+
 สถานะปัจจุบัน: core engine พร้อมใช้งานเป็น MCP server แล้ว มี Markdown + Git เป็น source of truth, Tantivy BM25 search, typed schemas, graph, audit history และ read-tier tool aliases ตาม blueprint ชุดแรก. Vector/Qdrant/BGE-M3 ยังเป็น phase ถัดไป ยังไม่ได้เปิดใช้ใน binary นี้
 
 ## What It Does

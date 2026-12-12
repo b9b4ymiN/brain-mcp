@@ -89,6 +89,7 @@ fn draft(subject: &str, predicate: &str, value: Value, domain: &str) -> ClaimDra
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 

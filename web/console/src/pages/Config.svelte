@@ -35,6 +35,7 @@
   import StateBox from '../components/StateBox.svelte'
   import HoloPanel from '../components/HoloPanel.svelte'
   import PageHead from '../components/PageHead.svelte'
+  import AccessPanel from '../components/AccessPanel.svelte'
 
   interface Props {
     session: SessionStore
@@ -427,6 +428,9 @@
       {/if}
     </StateBox>
   </HoloPanel>
+
+  <!-- Panel 3 (v2 P1.7): spaces, tokens and page-write policy -->
+  <AccessPanel {toasts} username={session.username} />
 </section>
 
 <style>

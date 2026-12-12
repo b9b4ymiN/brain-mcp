@@ -64,6 +64,7 @@ fn evidence_draft(subject: &str, value: i64) -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 
@@ -78,6 +79,7 @@ fn preference_draft(subject: &str, value: &str) -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 

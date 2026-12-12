@@ -62,6 +62,7 @@ fn draft(subject: &str, value: i64) -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 
@@ -146,6 +147,7 @@ fn seed_user_assertion(
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )
@@ -192,6 +194,7 @@ fn confirm_a_claim_object_id(store: &SemanticStore, context: &TrustedContext) ->
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )

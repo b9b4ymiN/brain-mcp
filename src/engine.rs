@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::RwLock;
 
@@ -11,6 +12,19 @@ use petgraph_live::live::{GraphState, GraphStateConfig};
 use petgraph_live::snapshot::{Compression, SnapshotConfig, SnapshotFormat};
 
 use crate::config::{self, GlobalConfig, ResolvedConfig, WikiEntry};
+
+/// Whether mounting a wiki may delete and rebuild an index that was built
+/// with another tokenizer. Only `serve` turns this on: a CLI command run
+/// while an older server is still up (for example `recovery upgrade
+/// --dry-run`) must never delete the index that server has open.
+static REBUILD_ON_TOKENIZER_CHANGE: AtomicBool = AtomicBool::new(false);
+
+/// Allow (or forbid) the tokenizer-change rebuild at mount; see
+/// [`REBUILD_ON_TOKENIZER_CHANGE`]. Called by `serve` before it builds the
+/// engine.
+pub fn set_rebuild_on_tokenizer_change(allow: bool) {
+    REBUILD_ON_TOKENIZER_CHANGE.store(allow, Ordering::SeqCst);
+}
 use crate::graph::{CommunityData, WikiGraph, WikiGraphCache};
 use crate::index_manager::{IndexReport, SpaceIndexManager, StalenessKind, UpdateReport};
 use crate::index_schema::IndexSchema;
@@ -227,6 +241,11 @@ impl WikiEngine {
         let ctx = mount_space(entry, &engine.state_dir, &engine.config)?;
         tracing::info!(wiki = %entry.name, "reload: mounted");
         engine.spaces.insert(entry.name.clone(), Arc::new(ctx));
+        // Keep the in-memory config in step so `wiki://<name>/...` URIs
+        // resolve to the new wiki (v2 P1.7; before, they fell back to the
+        // default wiki until a restart).
+        engine.config.wikis.retain(|w| w.name != entry.name);
+        engine.config.wikis.push(entry.clone());
         Ok(())
     }
 
@@ -241,6 +260,7 @@ impl WikiEngine {
         if engine.spaces.remove(name).is_none() {
             anyhow::bail!("wiki \"{name}\" is not mounted");
         }
+        engine.config.wikis.retain(|w| w.name != name);
         tracing::info!(wiki = %name, "reload: unmounted");
         Ok(())
     }
@@ -283,13 +303,38 @@ fn mount_space(entry: &WikiEntry, state_dir: &Path, config: &GlobalConfig) -> Re
     let status = index_manager.status(&repo_root);
     let needs_first_build = status.as_ref().map(|s| s.built.is_none()).unwrap_or(true);
 
-    if needs_first_build {
-        tracing::info!(wiki = %entry.name, "building index for the first time");
+    let mut tokenizer_changed = index_manager.tokenizer_changed(&config.index.tokenizer);
+    // When the rebuild is left to the server, leave the index alone
+    // entirely: an incremental update would write documents built with the
+    // new tokenizer into an index that still uses the old one.
+    let mut deferred = false;
+    if tokenizer_changed && !needs_first_build && !REBUILD_ON_TOKENIZER_CHANGE.load(Ordering::SeqCst)
+    {
+        tracing::warn!(
+            wiki = %entry.name,
+            tokenizer = %config.index.tokenizer,
+            "index was built with another tokenizer; it is rebuilt when the server starts \
+             (or run `llm-wiki index rebuild` with the server stopped)",
+        );
+        tokenizer_changed = false;
+        deferred = true;
+    }
+
+    if needs_first_build || tokenizer_changed {
+        if tokenizer_changed {
+            tracing::info!(
+                wiki = %entry.name,
+                tokenizer = %config.index.tokenizer,
+                "index tokenizer changed, rebuilding",
+            );
+        } else {
+            tracing::info!(wiki = %entry.name, "building index for the first time");
+        }
         if let Err(e) = index_manager.rebuild(&wiki_root, &repo_root, &index_schema, &type_registry)
         {
             tracing::warn!(wiki = %entry.name, error = %e, "initial index build failed");
         }
-    } else if config.index.auto_rebuild {
+    } else if config.index.auto_rebuild && !deferred {
         match index_manager.staleness_kind(&repo_root) {
             Ok(StalenessKind::Current) => {}
             Ok(StalenessKind::CommitChanged) => {

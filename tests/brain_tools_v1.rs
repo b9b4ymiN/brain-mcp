@@ -41,6 +41,7 @@ fn capture_assertion_and_confirm(store: &SemanticStore, subject: &str, value: &s
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )
@@ -197,6 +198,7 @@ fn brain_capture_and_confirm_round_trip() {
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )

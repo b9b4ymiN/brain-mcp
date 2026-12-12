@@ -60,6 +60,7 @@ fn preference_draft(subject: &str, value: &str) -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 
@@ -74,6 +75,7 @@ fn stock_draft(subject: &str, value: i64) -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 
@@ -408,6 +410,7 @@ fn merge_entities_moves_claims_and_keeps_aliases_as_backlinks() {
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )
@@ -490,6 +493,7 @@ fn merge_entities_allows_cross_domain() {
                     privacy_label: PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: None,
                 },
             },
         )

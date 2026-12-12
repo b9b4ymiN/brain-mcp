@@ -175,6 +175,10 @@ pub struct ConsoleApiState {
     /// [`Self::with_engine`]), those endpoints can read `EngineState` and call
     /// `ops::stats` / `ops::index::*`.
     pub engine: Option<Arc<crate::engine::WikiEngine>>,
+    /// v2 P0.4 page Inbox (`/pages/*` routes). `None` → those routes 404.
+    pub page_inbox: Option<Arc<crate::page_inbox::PageInbox>>,
+    /// v2 P1.7 live token registry (`/access*` routes). `None` → 404.
+    pub access_registry: Option<crate::access_live::LiveRegistry>,
 }
 
 impl ConsoleApiState {
@@ -227,6 +231,8 @@ impl ConsoleApiState {
             ai_provider: None,       // Phase 3 — set via with_ai_provider builder
             subject_validator: None, // Phase 1.5 — set via with_subject_validator
             engine: None,            // Console-expansion — set via with_engine builder
+            page_inbox: None,        // v2 P0.4 — set via with_page_inbox builder
+            access_registry: None,   // v2 P1.7 — set via with_access_registry
         }
     }
 
@@ -255,6 +261,18 @@ impl ConsoleApiState {
     /// data. Production wires this via `server::serve`; tests that exercise
     /// engine-backed endpoints pass `Some(...)`; tests that don't leave it
     /// `None`.
+    /// Attach the v2 page Inbox (P0.4) so the Console can list, approve and
+    /// reject agent page proposals.
+    pub fn with_page_inbox(mut self, inbox: Arc<crate::page_inbox::PageInbox>) -> Self {
+        self.page_inbox = Some(inbox);
+        self
+    }
+
+    pub fn with_access_registry(mut self, registry: crate::access_live::LiveRegistry) -> Self {
+        self.access_registry = Some(registry);
+        self
+    }
+
     pub fn with_engine(mut self, engine: Arc<crate::engine::WikiEngine>) -> Self {
         self.engine = Some(engine);
         self
@@ -337,6 +355,20 @@ pub fn router(state: ConsoleApiState) -> Router {
         .route("/inbox/{proposal_id}/approve", post(approve))
         .route("/inbox/{proposal_id}/reject", post(reject))
         .route("/inbox/{proposal_id}/supersede", post(supersede))
+        .route("/pages/inbox", get(pages_inbox))
+        .route("/pages/audit", get(pages_audit))
+        .route("/pages/inbox/{proposal_id}/approve", post(pages_approve))
+        .route("/pages/inbox/{proposal_id}/reject", post(pages_reject))
+        .route("/access", get(access_get))
+        .route("/access/reload", post(access_reload))
+        .route("/access/activity", get(access_activity))
+        .route("/access/spaces", post(access_space_add))
+        .route("/access/spaces/{name}/policy", post(access_space_policy))
+        .route("/access/spaces/{name}/remove", post(access_space_remove))
+        .route("/access/tokens", post(access_token_create))
+        .route("/access/tokens/{name}", post(access_token_update))
+        .route("/access/tokens/{name}/rotate", post(access_token_rotate))
+        .route("/access/tokens/{name}/delete", post(access_token_delete))
         .route("/galaxy", get(galaxy))
         // Console-expansion (2026-07-25) — engine-backed read surfaces.
         .route("/status", get(status))
@@ -360,6 +392,13 @@ pub fn router(state: ConsoleApiState) -> Router {
         .route("/purge/execute", post(purge_execute))
         .route("/purge/status", get(purge_status))
         .with_state(state)
+        // Every answer here is per-session data (and `/access` answers can
+        // carry a new token's plaintext once): never let a browser or proxy
+        // keep a copy.
+        .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        ))
 }
 
 // ── errors ──────────────────────────────────────────────────────────────────
@@ -1078,6 +1117,29 @@ async fn ai_review(
     existing.extend(current.future.iter().cloned());
     existing.extend(current.past.iter().cloned());
 
+    // v2 P2.3: the proposal's space decides whether the AI review may send
+    // anything out, and only claims from that same space go with it.
+    let space_map = state
+        .access_registry
+        .as_ref()
+        .map(|r| r.current().space_map().clone())
+        .unwrap_or_default();
+    let proposal_space = proposal
+        .space
+        .clone()
+        .unwrap_or_else(|| space_map.default_space().to_owned());
+    let outbound_ok = space_map.require_outbound(&proposal_space).is_ok();
+    let claim_spaces = state
+        .store
+        .claim_spaces()
+        .map_err(|e| map_semantic_error(&e))?;
+    existing.retain(|c| {
+        claim_spaces
+            .get(&c.claim_id)
+            .map(|s| s == &proposal_space)
+            .unwrap_or(false)
+    });
+
     let input = crate::quality::QualityCheckerInput {
         proposal,
         evidence: &evidence,
@@ -1098,7 +1160,13 @@ async fn ai_review(
     // `(empty, false)` — graceful degradation to deterministic-only, no
     // error surfaced to the client (matches brain_extract posture).
     let mut ai_used = false;
-    if let Some(provider) = state.ai_provider.clone() {
+    if !outbound_ok {
+        tracing::info!(
+            space = %proposal_space,
+            "AI review skipped: space keeps its content on this server (outbound = deny)"
+        );
+    }
+    if let Some(provider) = state.ai_provider.clone().filter(|_| outbound_ok) {
         let ai_checker = crate::quality::AiQualityChecker::new(provider);
         let (ai_tags, ran) = ai_checker.check(&input).await;
         tags.extend(ai_tags);
@@ -1882,6 +1950,94 @@ async fn reauth(
 
 // ── review routes ───────────────────────────────────────────────────────────
 
+// ── v2 P0.4 page Inbox ───────────────────────────────────────────────────────
+
+/// Principal label the Console acts as when it approves/rejects pages.
+const CONSOLE_ACTOR: &str = "console";
+
+fn page_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    (
+        status,
+        Json(json!({"error": "page_inbox", "message": message.to_string()})),
+    )
+        .into_response()
+}
+
+async fn pages_inbox(State(state): State<ConsoleApiState>, _session: AuthSession) -> Response {
+    let Some(inbox) = state.page_inbox.clone() else {
+        return page_error(StatusCode::NOT_FOUND, "page inbox not enabled");
+    };
+    match inbox.list_pending() {
+        Ok(list) => Json(json!({"count": list.len(), "proposals": list})).into_response(),
+        Err(e) => page_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PagesAuditQuery {
+    limit: Option<usize>,
+}
+
+async fn pages_audit(
+    State(state): State<ConsoleApiState>,
+    _session: AuthSession,
+    Query(q): Query<PagesAuditQuery>,
+) -> Response {
+    let Some(inbox) = state.page_inbox.clone() else {
+        return page_error(StatusCode::NOT_FOUND, "page inbox not enabled");
+    };
+    match inbox.audit_log(q.limit.unwrap_or(100).min(1000)) {
+        Ok(rows) => Json(json!({"count": rows.len(), "entries": rows})).into_response(),
+        Err(e) => page_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn pages_approve(
+    State(state): State<ConsoleApiState>,
+    _session: CsrfSession,
+    Path(proposal_id): Path<String>,
+) -> Response {
+    let (Some(inbox), Some(engine)) = (state.page_inbox.clone(), state.engine.clone()) else {
+        return page_error(StatusCode::NOT_FOUND, "page inbox not enabled");
+    };
+    let actor = crate::page_inbox::Actor {
+        label: CONSOLE_ACTOR.to_owned(),
+        is_admin: true,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        crate::page_inbox::approve_page(&engine, &inbox, &proposal_id, &actor, |_| true)
+    })
+    .await;
+    match result {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => page_error(StatusCode::CONFLICT, e),
+        Err(e) => page_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn pages_reject(
+    State(state): State<ConsoleApiState>,
+    _session: CsrfSession,
+    Path(proposal_id): Path<String>,
+) -> Response {
+    let Some(inbox) = state.page_inbox.clone() else {
+        return page_error(StatusCode::NOT_FOUND, "page inbox not enabled");
+    };
+    let actor = crate::page_inbox::Actor {
+        label: CONSOLE_ACTOR.to_owned(),
+        is_admin: true,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        crate::page_inbox::reject_page(&inbox, &proposal_id, &actor, |_| true)
+    })
+    .await;
+    match result {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => page_error(StatusCode::CONFLICT, e),
+        Err(e) => page_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn approve(
     State(state): State<ConsoleApiState>,
     session: CsrfSession,
@@ -2066,5 +2222,513 @@ mod tests {
             Some("xyz")
         );
         assert_eq!(cookie_value("other=1", "brain_console_session"), None);
+    }
+}
+
+
+// ── v2 P1.7: spaces, tokens and policy from the Console ──────────────────────
+//
+// Every change goes through `LiveRegistry::update` (validate → write file →
+// swap), so `/mcp` sees it on the next request with no restart. Changes
+// need a recent login (same freshness window as hard purge) because they
+// issue or widen credentials. Plaintext tokens are returned once and never
+// stored or logged.
+
+fn access_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    (
+        status,
+        Json(json!({"error": "access", "message": message.to_string()})),
+    )
+        .into_response()
+}
+
+fn access_parts(
+    state: &ConsoleApiState,
+) -> Result<(crate::access_live::LiveRegistry, Arc<crate::engine::WikiEngine>), Response> {
+    let Some(registry) = state.access_registry.clone() else {
+        return Err(access_error(
+            StatusCode::NOT_FOUND,
+            "token registry not configured (set BRAIN_MCP_ACCESS_FILE or [serve] mcp_access_file)",
+        ));
+    };
+    let Some(engine) = state.engine.clone() else {
+        return Err(access_error(StatusCode::NOT_FOUND, "engine not attached"));
+    };
+    Ok((registry, engine))
+}
+
+fn parse_page_write(raw: &str) -> Result<crate::access::PageWrite, String> {
+    match raw {
+        "auto" => Ok(crate::access::PageWrite::Auto),
+        "inbox" => Ok(crate::access::PageWrite::Inbox),
+        other => Err(format!("page_write must be 'auto' or 'inbox', got '{other}'")),
+    }
+}
+
+/// Spaces + tokens view. Never includes a token hash.
+fn access_view(registry: &crate::access_live::LiveRegistry, engine: &crate::engine::WikiEngine) -> Value {
+    let reg = registry.current();
+    let map = reg.space_map();
+    let (wikis, default_wiki, paths) = {
+        let st = engine.state.read();
+        let mut wikis: Vec<String> = st.spaces.keys().cloned().collect();
+        wikis.sort();
+        let paths: HashMap<String, String> = st
+            .spaces
+            .iter()
+            .map(|(k, v)| (k.clone(), v.repo_root.display().to_string()))
+            .collect();
+        (wikis, st.default_wiki_name().to_owned(), paths)
+    };
+    let mut names: std::collections::BTreeSet<String> =
+        map.known_spaces(&wikis, &default_wiki).into_iter().collect();
+    names.insert(reg.default_space().to_owned());
+    for def in &reg.source().spaces {
+        names.insert(def.name.clone());
+    }
+    let spaces: Vec<Value> = names
+        .into_iter()
+        .filter(|n| !n.starts_with("unmapped:"))
+        .map(|name| {
+            let wiki = map.wiki_for_space(&name, &wikis, &default_wiki);
+            let tokens: Vec<&str> = reg
+                .entries()
+                .filter(|t| t.spaces.iter().any(|s| s == &name || s == "*"))
+                .map(|t| t.name.as_str())
+                .collect();
+            json!({
+                "name": name,
+                "default": name == reg.default_space(),
+                "wiki": wiki,
+                "path": wiki.as_ref().and_then(|w| paths.get(w)),
+                "page_write": map.page_write(&name).as_str(),
+                "outbound": map.outbound(&name).as_str(),
+                "tokens": tokens,
+            })
+        })
+        .collect();
+    let tokens: Vec<crate::access_live::TokenView> =
+        reg.entries().map(crate::access_live::TokenView::from).collect();
+    json!({
+        "file": registry.path().map(|p| p.display().to_string()),
+        "default_space": reg.default_space(),
+        "scopes": ["read", "propose", "confirm", "extract", "admin"],
+        "spaces": spaces,
+        "tokens": tokens,
+    })
+}
+
+async fn access_get(State(state): State<ConsoleApiState>, _session: AuthSession) -> Response {
+    match access_parts(&state) {
+        Ok((registry, engine)) => Json(access_view(&registry, &engine)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn access_reload(State(state): State<ConsoleApiState>, session: CsrfSession) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match registry.reload() {
+        Ok(()) => {
+            tracing::info!("console: token registry reloaded from disk");
+            Json(access_view(&registry, &engine)).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenActivityQuery {
+    #[serde(default)]
+    days: Option<u32>,
+}
+
+/// `GET /api/v1/access/activity?days=7` — MCP calls per token (v2 P2.5).
+/// Every token in the access file is listed, with zeros when it made no
+/// call; a name that is no longer in the file is marked `removed`.
+async fn access_activity(
+    State(state): State<ConsoleApiState>,
+    _session: AuthSession,
+    Query(q): Query<TokenActivityQuery>,
+) -> Response {
+    let (registry, _engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let Some(inbox) = state.page_inbox.clone() else {
+        return access_error(StatusCode::NOT_FOUND, "page inbox not attached");
+    };
+    let days = q.days.unwrap_or(7).clamp(1, crate::page_inbox::TOKEN_ACTIVITY_KEEP_DAYS as u32);
+    let rows = match tokio::task::spawn_blocking(move || inbox.token_activity(days)).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => return access_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return access_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let reg = registry.current();
+    let mut by_name: std::collections::BTreeMap<String, crate::page_inbox::TokenActivity> =
+        rows.into_iter().map(|r| (r.token.clone(), r)).collect();
+    let mut tokens: Vec<Value> = Vec::new();
+    for entry in reg.entries() {
+        let a = by_name.remove(&entry.name).unwrap_or_else(|| crate::page_inbox::TokenActivity {
+            token: entry.name.clone(),
+            ..Default::default()
+        });
+        tokens.push(json!({
+            "name": a.token, "ok": a.ok, "error": a.error, "denied": a.denied,
+            "last_at": a.last_at, "tools": a.tools, "removed": false,
+        }));
+    }
+    for (_, a) in by_name {
+        tokens.push(json!({
+            "name": a.token, "ok": a.ok, "error": a.error, "denied": a.denied,
+            "last_at": a.last_at, "tools": a.tools, "removed": true,
+        }));
+    }
+    Json(json!({ "days": days, "tokens": tokens })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SpaceAddBody {
+    name: String,
+    #[serde(default)]
+    page_write: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn access_space_add(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Json(body): Json<SpaceAddBody>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let page_write = match body.page_write.as_deref().map(parse_page_write).transpose() {
+        Ok(p) => p,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    let name = body.name.trim().to_owned();
+    // A wiki with this name that already belongs to another space (for
+    // example the default space's wiki) cannot become a new space.
+    {
+        let st = engine.state.read();
+        if st.spaces.contains_key(&name) {
+            let wikis: Vec<String> = st.spaces.keys().cloned().collect();
+            let owner = registry
+                .current()
+                .space_map()
+                .space_for_wiki(&name, &wikis, st.default_wiki_name());
+            if owner != name && !owner.starts_with("unmapped:") {
+                return access_error(
+                    StatusCode::CONFLICT,
+                    format!("a wiki named '{name}' already holds the pages of space '{owner}'; pick another name"),
+                );
+            }
+        }
+    }
+    if let Err(e) = registry.update(|f| crate::access_live::add_space(f, &name, page_write)) {
+        return access_error(StatusCode::CONFLICT, e);
+    }
+    // Create (or re-register) the wiki next to the default wiki and mount
+    // it in the running engine. Re-adding a removed space reuses its files.
+    let engine2 = engine.clone();
+    let name2 = name.clone();
+    let description = body.description.clone();
+    let created = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let (mounted, config_path, root) = {
+            let st = engine2.state.read();
+            let root = st
+                .spaces
+                .get(st.default_wiki_name())
+                .and_then(|c| c.repo_root.parent().map(|p| p.to_path_buf()))
+                .ok_or_else(|| anyhow::anyhow!("cannot find the default wiki's folder"))?;
+            (st.spaces.contains_key(&name2), st.config_path.clone(), root)
+        };
+        let path = root.join(&name2);
+        if !mounted {
+            crate::ops::spaces_create(
+                &path,
+                &name2,
+                description.as_deref(),
+                false,
+                false,
+                &config_path,
+                Some(&engine2),
+                None,
+            )?;
+        }
+        Ok(path.display().to_string())
+    })
+    .await;
+    match created {
+        Ok(Ok(path)) => {
+            tracing::info!(space = %name, %path, "console: space added");
+            let mut view = access_view(&registry, &engine);
+            view["added"] = json!({"space": name, "path": path});
+            Json(view).into_response()
+        }
+        other => {
+            let _ = registry.update(|f| crate::access_live::remove_space(f, &name).map(|_| ()));
+            let msg = match other {
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+                Ok(Ok(_)) => unreachable!(),
+            };
+            access_error(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot create the space's wiki: {msg}"))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SpacePolicyBody {
+    #[serde(default)]
+    page_write: Option<String>,
+    /// v2 P2.3: `allow` | `deny`.
+    #[serde(default)]
+    outbound: Option<String>,
+}
+
+fn parse_outbound(raw: &str) -> Result<crate::access::Outbound, String> {
+    match raw {
+        "allow" => Ok(crate::access::Outbound::Allow),
+        "deny" => Ok(crate::access::Outbound::Deny),
+        other => Err(format!("outbound must be 'allow' or 'deny', got '{other}'")),
+    }
+}
+
+async fn access_space_policy(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+    Json(body): Json<SpacePolicyBody>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let policy = match body.page_write.as_deref().map(parse_page_write).transpose() {
+        Ok(p) => p,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    let outbound = match body.outbound.as_deref().map(parse_outbound).transpose() {
+        Ok(o) => o,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    match registry.update(|f| crate::access_live::set_space_rules(f, &name, policy, outbound)) {
+        Ok(()) => {
+            tracing::info!(
+                space = %name,
+                page_write = policy.map(|p| p.as_str()),
+                outbound = outbound.map(|o| o.as_str()),
+                "console: space policy changed"
+            );
+            Json(access_view(&registry, &engine)).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn access_space_remove(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let wiki = {
+        let st = engine.state.read();
+        let mut wikis: Vec<String> = st.spaces.keys().cloned().collect();
+        wikis.sort();
+        registry
+            .current()
+            .space_map()
+            .wiki_for_space(&name, &wikis, st.default_wiki_name())
+            .map(|w| (w.clone(), st.spaces.get(&w).map(|c| c.repo_root.display().to_string())))
+    };
+    let touched = match registry.update(|f| crate::access_live::remove_space(f, &name)) {
+        Ok(t) => t,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    // Unmount + unregister the wiki; its files and Git history stay.
+    let mut kept_at = None;
+    if let Some((wiki, path)) = wiki {
+        let engine2 = engine.clone();
+        let w = wiki.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let config_path = engine2.state.read().config_path.clone();
+            crate::ops::spaces_remove(&w, false, &config_path, Some(&engine2))
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => kept_at = path,
+            Ok(Err(e)) => {
+                return access_error(
+                    StatusCode::CONFLICT,
+                    format!("space removed from the registry, but the wiki '{wiki}' could not be unmounted: {e}"),
+                );
+            }
+            Err(e) => return access_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    }
+    tracing::info!(space = %name, tokens = ?touched, "console: space removed (files kept)");
+    let mut view = access_view(&registry, &engine);
+    view["removed"] = json!({"space": name, "tokens_changed": touched, "files_kept_at": kept_at});
+    Json(view).into_response()
+}
+
+#[derive(Deserialize)]
+struct TokenCreateBody {
+    name: String,
+    scopes: Vec<String>,
+    spaces: Vec<String>,
+    #[serde(default)]
+    default_space: Option<String>,
+}
+
+async fn access_token_create(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Json(body): Json<TokenCreateBody>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let scopes = match crate::access_live::parse_scopes(&body.scopes) {
+        Ok(s) => s,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    let name = body.name.trim().to_owned();
+    let result = registry.update(|f| {
+        crate::access_live::create_token(f, &name, scopes, body.spaces.clone(), body.default_space.clone())
+    });
+    match result {
+        Ok(token) => {
+            tracing::info!(token_name = %name, "console: token created");
+            let mut view = access_view(&registry, &engine);
+            view["created"] = json!({
+                "name": name,
+                "token": token,
+                "note": "Copy this token now. It is shown once and is not stored; only its SHA-256 is kept.",
+            });
+            Json(view).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenUpdateBody {
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    spaces: Option<Vec<String>>,
+    /// `""` clears it.
+    #[serde(default)]
+    default_space: Option<String>,
+    #[serde(default)]
+    disabled: Option<bool>,
+}
+
+async fn access_token_update(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+    Json(body): Json<TokenUpdateBody>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let scopes = match body.scopes.as_deref().map(crate::access_live::parse_scopes).transpose() {
+        Ok(s) => s,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    let change = crate::access_live::TokenChange {
+        scopes,
+        spaces: body.spaces,
+        default_space: body
+            .default_space
+            .map(|d| if d.trim().is_empty() { None } else { Some(d.trim().to_owned()) }),
+        disabled: body.disabled,
+    };
+    match registry.update(|f| crate::access_live::update_token(f, &name, change)) {
+        Ok(()) => {
+            tracing::info!(token_name = %name, "console: token changed");
+            Json(access_view(&registry, &engine)).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn access_token_rotate(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match registry.update(|f| crate::access_live::rotate_token(f, &name)) {
+        Ok(token) => {
+            tracing::info!(token_name = %name, "console: token rotated");
+            let mut view = access_view(&registry, &engine);
+            view["created"] = json!({
+                "name": name,
+                "token": token,
+                "note": "The old token stopped working. Copy the new one now; it is shown once.",
+            });
+            Json(view).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn access_token_delete(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match registry.update(|f| crate::access_live::delete_token(f, &name)) {
+        Ok(()) => {
+            tracing::info!(token_name = %name, "console: token deleted");
+            Json(access_view(&registry, &engine)).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
     }
 }

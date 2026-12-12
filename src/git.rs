@@ -54,6 +54,42 @@ pub fn commit_paths(repo_root: &Path, paths: &[&Path], message: &str) -> Result<
     })
 }
 
+/// Commit exactly `paths` (their working-tree content) on top of HEAD.
+/// Unlike [`commit_paths`], anything else already staged in the index is
+/// left staged and NOT included (v2 page writes commit only the page).
+/// Returns empty string if nothing changed.
+pub fn commit_only_paths(repo_root: &Path, paths: &[&Path], message: &str) -> Result<String> {
+    do_commit(repo_root, message, |repo| {
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let mut tree_index = git2::Index::new()?;
+        if let Some(parent) = &parent {
+            tree_index.read_tree(&parent.tree()?)?;
+        }
+        let mut index = repo.index()?;
+        for path in paths {
+            let rel = path.strip_prefix(repo_root).unwrap_or(path);
+            if path.exists() {
+                // Stage through the real index first (working-tree mode and
+                // filters), then copy that exact entry into the commit tree,
+                // so the tree and the index agree on blob id and mode.
+                index.add_path(rel)?;
+                let entry = index
+                    .get_path(rel, 0)
+                    .ok_or_else(|| anyhow::anyhow!("staged entry missing for {}", rel.display()))?;
+                tree_index.add(&entry)?;
+            } else {
+                let _ = tree_index.remove_path(rel);
+                let _ = index.remove_path(rel);
+            }
+        }
+        // Keep the real index in step for these paths only.
+        index.write()?;
+        let tree_oid = tree_index.write_tree_to(repo)?;
+        let tree = repo.find_tree(tree_oid)?;
+        Ok((tree, tree_oid, parent))
+    })
+}
+
 /// Shared commit logic with lock-contention retry.
 fn do_commit<F>(repo_root: &Path, message: &str, stage: F) -> Result<String>
 where

@@ -179,7 +179,9 @@ impl SpaceIndexManager {
 
         let try_open = || -> Result<Index> {
             let dir = MmapDirectory::open(&search_dir)?;
-            Ok(Index::open(dir)?)
+            let index = Index::open(dir)?;
+            crate::thai_tokenizer::register(&index);
+            Ok(index)
         };
 
         let index = match try_open() {
@@ -244,6 +246,7 @@ impl SpaceIndexManager {
             let dir = MmapDirectory::open(&search_dir)
                 .with_context(|| format!("failed to open index dir: {}", search_dir.display()))?;
             let index = Index::open(dir).context("failed to open index")?;
+            crate::thai_tokenizer::register(&index);
             Ok(index.writer(50_000_000)?)
         }
     }
@@ -314,6 +317,7 @@ impl SpaceIndexManager {
         let dir = MmapDirectory::open(&search_dir)
             .with_context(|| format!("failed to open index dir: {}", search_dir.display()))?;
         let index = Index::create(dir, is.schema.clone(), IndexSettings::default())?;
+        crate::thai_tokenizer::register(&index);
         let mut writer: IndexWriter = index.writer(50_000_000)?;
         writer.delete_all_documents()?;
 
@@ -570,7 +574,9 @@ impl SpaceIndexManager {
         let (openable, queryable) = if search_dir.exists() {
             let try_open = || -> std::result::Result<Index, Box<dyn std::error::Error>> {
                 let dir = MmapDirectory::open(&search_dir)?;
-                Ok(Index::open(dir)?)
+                let index = Index::open(dir)?;
+                crate::thai_tokenizer::register(&index);
+                Ok(index)
             };
             match try_open() {
                 Ok(index) => {
@@ -615,6 +621,36 @@ impl SpaceIndexManager {
         writer.commit()?;
         self.reload_reader()?;
         Ok(())
+    }
+
+    /// Tokenizer name of the on-disk index's `body` field, if an index exists.
+    ///
+    /// Read from the index's own schema (meta.json), so an index built by an
+    /// older binary with `en_stem` is detected after the default changes to
+    /// `en_stem_th` (design v2 P1.2). The `state.toml` schema hash only covers
+    /// type definitions and would not notice a tokenizer change.
+    pub fn tokenizer_on_disk(&self) -> Option<String> {
+        let search_dir = self.index_path.join("search-index");
+        if !search_dir.join("meta.json").exists() {
+            return None;
+        }
+        let dir = MmapDirectory::open(&search_dir).ok()?;
+        let index = Index::open(dir).ok()?;
+        let schema = index.schema();
+        let field = schema.get_field("body").ok()?;
+        match schema.get_field_entry(field).field_type() {
+            tantivy::schema::FieldType::Str(opts) => opts
+                .get_indexing_options()
+                .map(|o| o.tokenizer().to_string()),
+            _ => None,
+        }
+    }
+
+    /// True when an index exists on disk and was built with a tokenizer other
+    /// than `configured`; such an index must be fully rebuilt before use,
+    /// because queries are analyzed with the configured tokenizer.
+    pub fn tokenizer_changed(&self, configured: &str) -> bool {
+        matches!(self.tokenizer_on_disk(), Some(t) if t != configured)
     }
 
     /// Determine what kind of staleness exists.

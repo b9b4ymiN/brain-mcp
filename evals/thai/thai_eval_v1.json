@@ -1,0 +1,809 @@
+{
+ "schema_version": 1,
+ "name": "thai-eval-v1",
+ "description": "Synthetic Thai/English retrieval eval for brain-mcp v2 (design P1.1). No user data. A query passes when any expected item is in the top 5 results (success@5, the design doc's p@5 gate). Pages marked distractor share query words in passing so that ranking, not mere matching, decides the top 5.",
+ "k": 5,
+ "pages": [
+  {
+   "slug": "search-results-tuning",
+   "space": "personal",
+   "title": "การปรับผลค้นหาในวิกิ",
+   "body": "ผลค้นหาที่ดีต้องเรียงตามความเกี่ยวข้อง ใช้ BM25 เป็นค่าเริ่มต้นและปรับน้ำหนักชื่อเรื่อง"
+  },
+  {
+   "slug": "thai-word-segmentation",
+   "space": "personal",
+   "title": "การตัดคำภาษาไทย",
+   "body": "ภาษาไทยเขียนติดกันไม่มีช่องว่าง ต้องตัดคำก่อนทำดัชนี วิธีง่ายคือใช้ n-gram"
+  },
+  {
+   "slug": "vcp-pattern",
+   "space": "personal",
+   "title": "รูปแบบ VCP",
+   "body": "Volatility Contraction Pattern คือการหดตัวของความผันผวน ราคาแกว่งแคบลงทีละช่วงก่อนเบรกเอาท์พร้อมวอลุ่ม"
+  },
+  {
+   "slug": "ptt-holding",
+   "space": "personal",
+   "title": "การถือหุ้นปตท.",
+   "body": "ถือหุ้นปตท.ระยะยาวเพื่อรับเงินปันผล ทบทวนเหตุผลการถือทุกไตรมาส"
+  },
+  {
+   "slug": "dividend-strategy",
+   "space": "personal",
+   "title": "กลยุทธ์หุ้นปันผล",
+   "body": "เลือกหุ้นที่จ่ายเงินปันผลสม่ำเสมอ อัตราปันผลมากกว่าสี่เปอร์เซ็นต์และกำไรไม่ลดลง"
+  },
+  {
+   "slug": "stop-loss-rules",
+   "space": "personal",
+   "title": "กฎตัดขาดทุน",
+   "body": "ตั้งจุดตัดขาดทุนไม่เกินแปดเปอร์เซ็นต์จากราคาซื้อ ห้ามถัวเฉลี่ยขาลง"
+  },
+  {
+   "slug": "position-sizing",
+   "space": "personal",
+   "title": "การกำหนดขนาดสถานะ",
+   "body": "เสี่ยงไม่เกินหนึ่งเปอร์เซ็นต์ของพอร์ตต่อการเทรดหนึ่งครั้ง"
+  },
+  {
+   "slug": "set50-watchlist",
+   "space": "personal",
+   "title": "รายชื่อหุ้นที่จับตา",
+   "body": "หุ้นในดัชนี SET50 ที่มีแนวโน้มขาขึ้นและอยู่เหนือเส้นค่าเฉลี่ย 200 วัน"
+  },
+  {
+   "slug": "insurance-claims-process",
+   "space": "company",
+   "title": "ขั้นตอนเคลมประกัน",
+   "body": "ลูกค้าแจ้งเคลมภายในสามสิบวัน เตรียมใบเสร็จและใบรับรองจากอู่หรือโรงพยาบาล"
+  },
+  {
+   "slug": "insurance-renewal",
+   "space": "company",
+   "title": "การต่ออายุกรมธรรม์",
+   "body": "แจ้งเตือนลูกค้าก่อนกรมธรรม์หมดอายุสี่สิบห้าวัน พร้อมใบเสนอราคาใหม่"
+  },
+  {
+   "slug": "motor-insurance",
+   "space": "company",
+   "title": "ประกันรถยนต์ชั้นหนึ่ง",
+   "body": "ความคุ้มครองครอบคลุมรถคู่กรณีและรถของผู้เอาประกัน รวมถึงไฟไหม้และน้ำท่วม"
+  },
+  {
+   "slug": "brain-mcp-architecture",
+   "space": "personal",
+   "title": "สถาปัตยกรรม brain-mcp",
+   "body": "brain-mcp เป็นเซิร์ฟเวอร์ MCP กลาง เก็บความรู้ใน Markdown และ Git ให้ทุกเอเจนต์ใช้ร่วมกัน"
+  },
+  {
+   "slug": "write-gate",
+   "space": "personal",
+   "title": "ประตูการเขียน",
+   "body": "ทุกการเขียนต้องผ่านการเสนอแล้วยืนยัน ไม่มีการเขียนเงียบโดยไม่มีคนตรวจ"
+  },
+  {
+   "slug": "token-scopes",
+   "space": "personal",
+   "title": "สิทธิ์ของโทเคน",
+   "body": "โทเคนแต่ละตัวมี scope อ่าน เสนอ และยืนยัน แยกตามเครื่องมือที่ใช้"
+  },
+  {
+   "slug": "rust-error-handling",
+   "space": "personal",
+   "title": "การจัดการข้อผิดพลาดใน Rust",
+   "body": "ใช้ anyhow กับ thiserror และหลีกเลี่ยง unwrap ในโค้ดที่ใช้งานจริง"
+  },
+  {
+   "slug": "n8n-automation",
+   "space": "personal",
+   "title": "ระบบอัตโนมัติด้วย n8n",
+   "body": "เวิร์กโฟลว์ n8n ดึงราคาหุ้นทุกเช้าแล้วส่งสรุปเข้า LINE"
+  },
+  {
+   "slug": "docker-deploy",
+   "space": "personal",
+   "title": "การติดตั้งด้วย Docker",
+   "body": "ใช้ docker compose รันเซิร์ฟเวอร์บน VM และปิดพอร์ตที่ไม่จำเป็นจากภายนอก"
+  },
+  {
+   "slug": "cloudflare-access",
+   "space": "personal",
+   "title": "การป้องกันด้วย Cloudflare Access",
+   "body": "ใช้ Cloudflare Access ป้องกันหน้า Console และปลายทาง MCP ก่อนถึงเซิร์ฟเวอร์"
+  },
+  {
+   "slug": "backup-policy",
+   "space": "personal",
+   "title": "นโยบายสำรองข้อมูล",
+   "body": "สำรองข้อมูลทุกคืน เข้ารหัสด้วย AES-GCM และเก็บย้อนหลังสามสิบวัน"
+  },
+  {
+   "slug": "morning-routine",
+   "space": "personal",
+   "title": "กิจวัตรตอนเช้า",
+   "body": "ตื่นตีห้าครึ่ง อ่านข่าวตลาดหุ้นต่างประเทศแล้ววางแผนงานของวัน"
+  },
+  {
+   "slug": "reading-list",
+   "space": "personal",
+   "title": "รายการหนังสือที่อยากอ่าน",
+   "body": "หนังสือการลงทุนแบบเน้นคุณค่าและหนังสือจิตวิทยาการเทรด"
+  },
+  {
+   "slug": "damodaran-valuation",
+   "space": "personal",
+   "title": "การประเมินมูลค่าแบบ Damodaran",
+   "body": "เชื่อมเรื่องเล่าธุรกิจเข้ากับตัวเลขในแบบจำลองมูลค่า"
+  },
+  {
+   "slug": "dcf-model",
+   "space": "personal",
+   "title": "แบบจำลองกระแสเงินสดคิดลด",
+   "body": "คำนวณมูลค่าปัจจุบันของกระแสเงินสดอิสระ ใช้ WACC เป็นอัตราคิดลด"
+  },
+  {
+   "slug": "earnings-season",
+   "space": "personal",
+   "title": "ฤดูประกาศงบ",
+   "body": "ติดตามงบไตรมาสของบริษัทจดทะเบียน เทียบกับประมาณการของนักวิเคราะห์"
+  },
+  {
+   "slug": "tax-planning",
+   "space": "personal",
+   "title": "การวางแผนภาษี",
+   "body": "ลดหย่อนภาษีด้วยกองทุน SSF และ RMF ก่อนสิ้นปี"
+  },
+  {
+   "slug": "home-network",
+   "space": "personal",
+   "title": "เครือข่ายที่บ้าน",
+   "body": "ตั้งค่าเราเตอร์ให้มี VLAN แยกอุปกรณ์ IoT ออกจากเครื่องทำงาน"
+  },
+  {
+   "slug": "ai-agents",
+   "space": "personal",
+   "title": "เอเจนต์ AI",
+   "body": "เอเจนต์ AI ใช้เครื่องมือผ่าน MCP เพื่ออ่านและเขียนความจำระยะยาว"
+  },
+  {
+   "slug": "prompt-engineering",
+   "space": "personal",
+   "title": "การเขียนพรอมต์",
+   "body": "พรอมต์ที่ดีบอกบทบาท เป้าหมาย และรูปแบบผลลัพธ์ที่ต้องการ"
+  },
+  {
+   "slug": "meeting-notes-q3",
+   "space": "company",
+   "title": "บันทึกประชุมไตรมาสสาม",
+   "body": "ทีมตกลงเลื่อนการเปิดตัวระบบใหม่ไปเดือนพฤศจิกายน"
+  },
+  {
+   "slug": "customer-onboarding",
+   "space": "company",
+   "title": "การรับลูกค้าใหม่",
+   "body": "ลูกค้าใหม่กรอกแบบฟอร์มความต้องการ แล้วนัดคุยภายในสามวันทำการ"
+  },
+  {
+   "slug": "commission-structure",
+   "space": "company",
+   "title": "โครงสร้างค่าคอมมิชชั่น",
+   "body": "ค่าคอมมิชชั่นประกันชีวิตปีแรกสูงกว่าปีต่อไป"
+  },
+  {
+   "slug": "market-breadth",
+   "space": "personal",
+   "title": "ความกว้างของตลาด",
+   "body": "นับจำนวนหุ้นที่ขึ้นเทียบกับหุ้นที่ลงเพื่อดูภาพรวมตลาด"
+  },
+  {
+   "slug": "relative-strength",
+   "space": "personal",
+   "title": "ความแข็งแกร่งสัมพัทธ์",
+   "body": "เปรียบเทียบผลตอบแทนหุ้นกับดัชนี เลือกหุ้นที่แข็งกว่าตลาด"
+  },
+  {
+   "slug": "gold-hedge",
+   "space": "personal",
+   "title": "ทองคำกับการป้องกันความเสี่ยง",
+   "body": "ถือทองคำสิบเปอร์เซ็นต์ของพอร์ตเพื่อลดความผันผวนรวม"
+  },
+  {
+   "slug": "fx-usd-thb",
+   "space": "personal",
+   "title": "อัตราแลกเปลี่ยนดอลลาร์บาท",
+   "body": "ค่าเงินบาทอ่อนส่งผลดีต่อหุ้นกลุ่มส่งออก"
+  },
+  {
+   "slug": "git-branching",
+   "space": "personal",
+   "title": "Git branching strategy",
+   "body": "Use short-lived feature branches and rebase onto main before merging."
+  },
+  {
+   "slug": "tantivy-notes",
+   "space": "personal",
+   "title": "Tantivy search engine",
+   "body": "Tantivy is a full-text search library written in Rust, similar to Lucene."
+  },
+  {
+   "slug": "sqlite-fts5",
+   "space": "personal",
+   "title": "SQLite FTS5",
+   "body": "FTS5 is the SQLite full-text search extension with BM25 ranking and a trigram tokenizer."
+  },
+  {
+   "slug": "kubernetes-basics",
+   "space": "personal",
+   "title": "Kubernetes basics",
+   "body": "Pods, deployments and services. We do not run the brain server on Kubernetes."
+  },
+  {
+   "slug": "weekly-planning",
+   "space": "personal",
+   "title": "Weekly planning",
+   "body": "Every Monday plan the week, review open loops and set three priorities."
+  },
+  {
+   "slug": "search-engine-compare",
+   "space": "personal",
+   "title": "เปรียบเทียบเครื่องมือค้นหา",
+   "body": "เทียบ Tantivy กับ Elasticsearch ด้านความเร็วและการใช้หน่วยความจำ"
+  },
+  {
+   "slug": "vector-search",
+   "space": "personal",
+   "title": "การค้นหาด้วยเวกเตอร์",
+   "body": "แปลงข้อความเป็นเวกเตอร์ด้วยโมเดล embedding แล้วหาความคล้ายกัน"
+  },
+  {
+   "slug": "weekly-review-dec",
+   "space": "personal",
+   "title": "ทบทวนงานประจำสัปดาห์",
+   "body": "สัปดาห์นี้ดูผลค้นหาในวิกิไปบ้าง ตัดขาดทุนหุ้นตัวหนึ่ง และอ่านเรื่องเงินปันผลเพิ่มเติม ส่วนใหญ่เวลาไปกับงานลูกค้า",
+   "distractor": true
+  },
+  {
+   "slug": "trading-journal-nov",
+   "space": "personal",
+   "title": "บันทึกการเทรดพฤศจิกายน",
+   "body": "เดือนนี้ความผันผวนสูง ขายหุ้นออกสองตัว เบรกเอาท์หลอกหนึ่งครั้ง ถือทองคำเท่าเดิม ค่าเงินบาทแกว่งมาก",
+   "distractor": true
+  },
+  {
+   "slug": "investing-faq",
+   "space": "personal",
+   "title": "คำถามที่พบบ่อยเรื่องการลงทุน",
+   "body": "หุ้นปันผลเหมาะกับใคร งบไตรมาสดูตรงไหน กระแสเงินสดสำคัญอย่างไร คำตอบสั้นๆ อยู่ในหน้านี้",
+   "distractor": true
+  },
+  {
+   "slug": "insurance-faq",
+   "space": "company",
+   "title": "คำถามที่พบบ่อยเรื่องประกัน",
+   "body": "ลูกค้าถามเรื่องเคลมบ่อยที่สุด รองลงมาคือกรมธรรม์หมดอายุและประกันรถยนต์ ค่าคอมมิชชั่นไม่ต้องแจ้งลูกค้า",
+   "distractor": true
+  },
+  {
+   "slug": "security-checklist",
+   "space": "personal",
+   "title": "รายการตรวจความปลอดภัย",
+   "body": "เข้ารหัสดิสก์ ตั้งสิทธิ์ของโทเคนให้แคบ ใช้ Cloudflare หน้าเว็บ ปิดพอร์ตที่ไม่ใช้ และสำรองข้อมูลก่อนอัปเกรด",
+   "distractor": true
+  },
+  {
+   "slug": "tools-i-use",
+   "space": "personal",
+   "title": "เครื่องมือที่ใช้ประจำ",
+   "body": "ใช้ n8n ส่ง LINE ใช้ docker compose บน VM ใช้ Kubernetes เฉพาะงานทดลอง และเขียนพรอมต์ให้เอเจนต์ช่วยงาน",
+   "distractor": true
+  },
+  {
+   "slug": "ideas-backlog",
+   "space": "personal",
+   "title": "ไอเดียที่ยังไม่ได้ทำ",
+   "body": "ระบบตัดคำที่ดีกว่าเดิม การค้นหาด้วยเวกเตอร์ เอเจนต์ช่วยเขียนพรอมต์ และสคริปต์ลดหย่อนภาษีอัตโนมัติ",
+   "distractor": true
+  },
+  {
+   "slug": "rust-learning",
+   "space": "personal",
+   "title": "บันทึกการเรียน Rust",
+   "body": "เรื่อง ownership ยากที่สุด ตอนนี้เลิกใช้ unwrap แล้ว เริ่มอ่าน Tantivy ซึ่งคล้าย Lucene",
+   "distractor": true
+  },
+  {
+   "slug": "company-roadmap",
+   "space": "company",
+   "title": "แผนงานบริษัท",
+   "body": "ไตรมาสหน้าเน้นลูกค้าใหม่ ปรับค่าคอมมิชชั่น และอาจเลื่อนการเปิดตัวแอปถ้าทีมไม่พร้อม",
+   "distractor": true
+  },
+  {
+   "slug": "market-notes-oct",
+   "space": "personal",
+   "title": "บันทึกตลาดตุลาคม",
+   "body": "SET50 อ่อนตัว ความแข็งแกร่งสัมพัทธ์ของกลุ่มธนาคารดีขึ้น หุ้นที่ขึ้นน้อยกว่าหุ้นที่ลง WACC ของบริษัทใหญ่สูงขึ้นตามดอกเบี้ย",
+   "distractor": true
+  },
+  {
+   "slug": "english-misc",
+   "space": "personal",
+   "title": "Misc notes",
+   "body": "Feature flags, priorities for Q1, trigram indexes in Postgres, and a VLAN cleanup are on the list.",
+   "distractor": true
+  },
+  {
+   "slug": "morning-checklist",
+   "space": "personal",
+   "title": "เช็กลิสต์ก่อนตลาดเปิด",
+   "body": "ดูข่าวต่างประเทศ ดูค่าเงินบาท ดูหุ้นที่จับตา ตั้งจุดตัดขาดทุน และกำหนดขนาดสถานะก่อนส่งคำสั่ง",
+   "distractor": true
+  },
+  {
+   "slug": "valuation-reading",
+   "space": "personal",
+   "title": "บทความเรื่องประเมินมูลค่า",
+   "body": "อ่านบทความของ Damodaran สองชิ้น เรื่อง DCF และกระแสเงินสด ยังไม่ได้สรุปลงวิกิ",
+   "distractor": true
+  },
+  {
+   "slug": "server-incident",
+   "space": "personal",
+   "title": "เหตุการณ์เซิร์ฟเวอร์ล่ม",
+   "body": "เซิร์ฟเวอร์ MCP หยุดตอบหลังอัปเดต Ubuntu ต้องย้อนกลับและสำรองข้อมูลใหม่",
+   "distractor": true
+  }
+ ],
+ "claims": [
+  {
+   "subject": "Best",
+   "predicate": "ถือหุ้น",
+   "value": "PTT",
+   "space": "personal"
+  },
+  {
+   "subject": "Best",
+   "predicate": "ถือหุ้น",
+   "value": "ADVANC",
+   "space": "personal"
+  },
+  {
+   "subject": "Best",
+   "predicate": "ตั้งเป้าปันผล",
+   "value": "ห้าเปอร์เซ็นต์ต่อปี",
+   "space": "personal"
+  },
+  {
+   "subject": "Best",
+   "predicate": "ภาษาที่ใช้เขียนโปรแกรม",
+   "value": "Rust",
+   "space": "personal"
+  },
+  {
+   "subject": "Best",
+   "predicate": "ใช้เครื่องมืออัตโนมัติ",
+   "value": "n8n",
+   "space": "personal"
+  },
+  {
+   "subject": "brain-mcp",
+   "predicate": "พอร์ตเซิร์ฟเวอร์",
+   "value": "2901",
+   "space": "personal"
+  },
+  {
+   "subject": "brain-mcp",
+   "predicate": "โมเดล LLM",
+   "value": "GLM-4.6",
+   "space": "personal"
+  },
+  {
+   "subject": "Best",
+   "predicate": "อาชีพ",
+   "value": "นายหน้าประกันภัย",
+   "space": "personal"
+  },
+  {
+   "subject": "Best",
+   "predicate": "ชอบรูปแบบกราฟ",
+   "value": "VCP",
+   "space": "personal"
+  },
+  {
+   "subject": "ลูกค้าเอ",
+   "predicate": "ประเภทกรมธรรม์",
+   "value": "ประกันรถยนต์ชั้นหนึ่ง",
+   "space": "company"
+  },
+  {
+   "subject": "ทีมขาย",
+   "predicate": "เป้ายอดขาย",
+   "value": "สองล้านบาทต่อไตรมาส",
+   "space": "company"
+  },
+  {
+   "subject": "Best",
+   "predicate": "ใช้ AI ช่วยวิเคราะห์",
+   "value": "Claude",
+   "space": "personal"
+  },
+  {
+   "subject": "VM",
+   "predicate": "ระบบปฏิบัติการ",
+   "value": "Ubuntu 24.04",
+   "space": "personal"
+  },
+  {
+   "subject": "Best",
+   "predicate": "ตื่นนอน",
+   "value": "05:30",
+   "space": "personal"
+  },
+  {
+   "subject": "Best",
+   "predicate": "ภาษาที่ถนัด",
+   "value": "ไทยและอังกฤษ",
+   "space": "personal"
+  }
+ ],
+ "queries": [
+  {
+   "query": "ผลค้นหา",
+   "category": "thai_compound",
+   "expected": [
+    "page:search-results-tuning"
+   ]
+  },
+  {
+   "query": "ตัดคำ",
+   "category": "thai_substring",
+   "expected": [
+    "page:thai-word-segmentation"
+   ]
+  },
+  {
+   "query": "ความผันผวน",
+   "category": "thai_word",
+   "expected": [
+    "page:vcp-pattern",
+    "page:gold-hedge"
+   ]
+  },
+  {
+   "query": "เบรกเอาท์",
+   "category": "thai_substring",
+   "expected": [
+    "page:vcp-pattern"
+   ]
+  },
+  {
+   "query": "หุ้นปันผล",
+   "category": "thai_compound",
+   "expected": [
+    "page:dividend-strategy"
+   ]
+  },
+  {
+   "query": "เงินปันผล",
+   "category": "thai_word",
+   "expected": [
+    "page:ptt-holding",
+    "page:dividend-strategy"
+   ]
+  },
+  {
+   "query": "ตัดขาดทุน",
+   "category": "thai_compound",
+   "expected": [
+    "page:stop-loss-rules"
+   ]
+  },
+  {
+   "query": "ขนาดสถานะ",
+   "category": "thai_compound",
+   "expected": [
+    "page:position-sizing"
+   ]
+  },
+  {
+   "query": "SET50",
+   "category": "english_term",
+   "expected": [
+    "page:set50-watchlist"
+   ]
+  },
+  {
+   "query": "เคลม",
+   "category": "thai_substring",
+   "expected": [
+    "page:insurance-claims-process"
+   ]
+  },
+  {
+   "query": "กรมธรรม์หมดอายุ",
+   "category": "thai_phrase",
+   "expected": [
+    "page:insurance-renewal"
+   ]
+  },
+  {
+   "query": "คู่กรณี",
+   "category": "thai_substring",
+   "expected": [
+    "page:motor-insurance"
+   ]
+  },
+  {
+   "query": "ประกันรถยนต์",
+   "category": "thai_compound",
+   "expected": [
+    "page:motor-insurance",
+    "claim:ลูกค้าเอ|ประเภทกรมธรรม์"
+   ]
+  },
+  {
+   "query": "เซิร์ฟเวอร์ MCP",
+   "category": "mixed",
+   "expected": [
+    "page:brain-mcp-architecture"
+   ]
+  },
+  {
+   "query": "เขียนเงียบ",
+   "category": "thai_substring",
+   "expected": [
+    "page:write-gate"
+   ]
+  },
+  {
+   "query": "สิทธิ์ของโทเคน",
+   "category": "thai_phrase",
+   "expected": [
+    "page:token-scopes"
+   ]
+  },
+  {
+   "query": "unwrap",
+   "category": "english_term",
+   "expected": [
+    "page:rust-error-handling"
+   ]
+  },
+  {
+   "query": "Ubuntu",
+   "category": "claim_value",
+   "expected": [
+    "claim:VM|ระบบปฏิบัติการ"
+   ]
+  },
+  {
+   "query": "LINE",
+   "category": "english_term",
+   "expected": [
+    "page:n8n-automation"
+   ]
+  },
+  {
+   "query": "docker compose",
+   "category": "english_phrase",
+   "expected": [
+    "page:docker-deploy"
+   ]
+  },
+  {
+   "query": "Cloudflare",
+   "category": "english_term",
+   "expected": [
+    "page:cloudflare-access"
+   ]
+  },
+  {
+   "query": "สำรองข้อมูล",
+   "category": "thai_compound",
+   "expected": [
+    "page:backup-policy"
+   ]
+  },
+  {
+   "query": "เข้ารหัส",
+   "category": "thai_substring",
+   "expected": [
+    "page:backup-policy"
+   ]
+  },
+  {
+   "query": "ตื่นตีห้า",
+   "category": "thai_substring",
+   "expected": [
+    "page:morning-routine"
+   ]
+  },
+  {
+   "query": "จิตวิทยาการเทรด",
+   "category": "thai_compound",
+   "expected": [
+    "page:reading-list"
+   ]
+  },
+  {
+   "query": "Damodaran",
+   "category": "english_term",
+   "expected": [
+    "page:damodaran-valuation"
+   ]
+  },
+  {
+   "query": "กระแสเงินสด",
+   "category": "thai_compound",
+   "expected": [
+    "page:dcf-model"
+   ]
+  },
+  {
+   "query": "WACC",
+   "category": "english_term",
+   "expected": [
+    "page:dcf-model"
+   ]
+  },
+  {
+   "query": "งบไตรมาส",
+   "category": "thai_compound",
+   "expected": [
+    "page:earnings-season"
+   ]
+  },
+  {
+   "query": "ลดหย่อนภาษี",
+   "category": "thai_compound",
+   "expected": [
+    "page:tax-planning"
+   ]
+  },
+  {
+   "query": "VLAN",
+   "category": "english_term",
+   "expected": [
+    "page:home-network"
+   ]
+  },
+  {
+   "query": "เอเจนต์",
+   "category": "thai_word",
+   "expected": [
+    "page:ai-agents",
+    "page:brain-mcp-architecture"
+   ]
+  },
+  {
+   "query": "พรอมต์",
+   "category": "thai_word",
+   "expected": [
+    "page:prompt-engineering"
+   ]
+  },
+  {
+   "query": "เลื่อนการเปิดตัว",
+   "category": "thai_phrase",
+   "expected": [
+    "page:meeting-notes-q3"
+   ]
+  },
+  {
+   "query": "ลูกค้าใหม่",
+   "category": "thai_compound",
+   "expected": [
+    "page:customer-onboarding"
+   ]
+  },
+  {
+   "query": "ค่าคอมมิชชั่น",
+   "category": "thai_compound",
+   "expected": [
+    "page:commission-structure"
+   ]
+  },
+  {
+   "query": "เป้ายอดขาย",
+   "category": "claim_predicate",
+   "expected": [
+    "claim:ทีมขาย|เป้ายอดขาย"
+   ]
+  },
+  {
+   "query": "แข็งแกร่งสัมพัทธ์",
+   "category": "thai_compound",
+   "expected": [
+    "page:relative-strength"
+   ]
+  },
+  {
+   "query": "ทองคำ",
+   "category": "thai_word",
+   "expected": [
+    "page:gold-hedge"
+   ]
+  },
+  {
+   "query": "ค่าเงินบาท",
+   "category": "thai_compound",
+   "expected": [
+    "page:fx-usd-thb"
+   ]
+  },
+  {
+   "query": "feature branches",
+   "category": "english_phrase",
+   "expected": [
+    "page:git-branching"
+   ]
+  },
+  {
+   "query": "Lucene",
+   "category": "english_term",
+   "expected": [
+    "page:tantivy-notes"
+   ]
+  },
+  {
+   "query": "trigram tokenizer",
+   "category": "english_phrase",
+   "expected": [
+    "page:sqlite-fts5"
+   ]
+  },
+  {
+   "query": "Kubernetes",
+   "category": "english_term",
+   "expected": [
+    "page:kubernetes-basics"
+   ]
+  },
+  {
+   "query": "priorities",
+   "category": "english_stem",
+   "expected": [
+    "page:weekly-planning"
+   ]
+  },
+  {
+   "query": "หุ้น",
+   "category": "claim_substring",
+   "expected": [
+    "claim:Best|ถือหุ้น",
+    "page:ptt-holding",
+    "page:dividend-strategy"
+   ]
+  },
+  {
+   "query": "พอร์ตเซิร์ฟเวอร์",
+   "category": "claim_predicate",
+   "expected": [
+    "claim:brain-mcp|พอร์ตเซิร์ฟเวอร์"
+   ]
+  },
+  {
+   "query": "GLM",
+   "category": "claim_value",
+   "expected": [
+    "claim:brain-mcp|โมเดล LLM"
+   ]
+  },
+  {
+   "query": "AI",
+   "category": "short_term",
+   "expected": [
+    "claim:Best|ใช้ AI ช่วยวิเคราะห์",
+    "page:ai-agents"
+   ]
+  },
+  {
+   "query": "นายหน้าประกัน",
+   "category": "claim_value",
+   "expected": [
+    "claim:Best|อาชีพ"
+   ]
+  }
+ ]
+}

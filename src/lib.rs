@@ -2,6 +2,14 @@
 //! MCP and ACP transports. The CLI is the primary interface; this crate also
 //! exposes the engine internals for embedding or testing.
 
+/// v2 access control: per-token registry with scopes and spaces.
+pub mod access;
+pub mod access_live;
+/// v2 P0.6 Cloudflare Access JWT verification.
+pub mod cf_access;
+/// v2 P0.4 page write policy: page Inbox + audit log.
+pub mod page_inbox;
+pub mod procedures;
 /// ACP (Agent Client Protocol) transport and session handling.
 pub mod acp;
 /// Console HTTP JSON API (Phase E Task E0.2) — browser-facing `/api/v1/*`
@@ -22,6 +30,7 @@ pub mod console;
 /// default, per-type threshold), domain eval report, and model/prompt
 /// regression report.
 pub mod consolidation;
+pub mod consolidation_report;
 pub mod default_schemas;
 /// Reproducible deployment contract (Task 6.1) — Docker Compose manifest,
 /// health/readiness gates, secret references, platform targets.
@@ -83,6 +92,7 @@ pub mod search;
 pub mod semantic;
 /// HTTP and stdio server entry points.
 pub mod server;
+pub mod session_summary;
 /// Slug validation, resolution, and URI parsing.
 pub mod slug;
 pub mod snippet;
@@ -96,6 +106,7 @@ pub mod subject_validator;
 /// Trust + operations views contract (Task 5.3) — trust flags, retrieval
 /// trace, provenance answers, job/backup summaries, destructive-action
 /// warnings. §5.3 + §10.
+pub mod thai_tokenizer;
 pub mod trust;
 /// Per-wiki type registry — schema compilation and validation.
 pub mod type_registry;

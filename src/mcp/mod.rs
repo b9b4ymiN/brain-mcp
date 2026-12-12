@@ -13,6 +13,8 @@ pub mod handlers;
 pub mod helpers;
 /// MCP tool definitions and dispatch table.
 pub mod tools;
+/// v2 agent surface: per-token tool filtering, spaces, `brain_recall`.
+pub mod v2;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -30,6 +32,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer};
 use tokio::sync::mpsc;
 
+use crate::page_inbox::CallOutcome;
 use crate::engine::{EngineState, WikiEngine};
 use crate::markdown;
 use crate::observability::IngestRateLimiter;
@@ -58,6 +61,9 @@ pub struct McpServer {
     /// tools return "brain not initialized". When Some, brain_search/get/status
     /// query the semantic ledger.
     pub semantic_store: Option<Arc<crate::semantic::SemanticStore>>,
+    /// v2 P0.4 page Inbox + audit log. Agent page writes (`brain_propose`
+    /// with `uri`) are refused when this is not attached.
+    pub page_inbox: Option<Arc<crate::page_inbox::PageInbox>>,
     /// Optional AI provider for `brain_extract` (Task D3). When None,
     /// `brain_extract` returns an error rather than silently no-op-ing —
     /// there is no default/mock provider wired in here (Phase D "NO MOCK"
@@ -67,6 +73,15 @@ pub struct McpServer {
     /// this comes from a validated token at the transport edge; in dev the
     /// bootstrap principal has all capabilities.
     principal: auth::AuthPrincipal,
+    /// v2 access principal (P0.1): who is calling, with scopes and spaces.
+    /// Owner by default (stdio, unauthenticated loopback HTTP, legacy
+    /// `BRAIN_MCP_TOKENS`); replaced per HTTP request by
+    /// [`McpServer::for_request`] when the `/mcp` auth middleware resolved a
+    /// registry token.
+    access: Arc<crate::access::AccessPrincipal>,
+    /// Space ↔ wiki map (v2). Defaults to "space = wiki of the same name,
+    /// default space = default wiki"; `serve` attaches the registry's map.
+    space_map: Arc<crate::access::SpaceMap>,
     /// Ingest limits (Task F2.3). `None` disables enforcement (legacy
     /// behavior — used by tests that pre-date the limit wiring and by any
     /// caller that builds an `McpServer` directly without going through
@@ -106,8 +121,13 @@ impl McpServer {
             web_refresh_tx: None,
             auth_policy: None,
             semantic_store: None,
+            page_inbox: None,
             ai_provider: None,
             principal: owner_principal(),
+            access: Arc::new(crate::access::AccessPrincipal::owner(
+                crate::access::DEFAULT_SPACE,
+            )),
+            space_map: Arc::new(crate::access::SpaceMap::default()),
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
             extraction_max_tokens: crate::extraction::DEFAULT_EXTRACTION_MAX_TOKENS,
@@ -128,7 +148,12 @@ impl McpServer {
             web_refresh_tx: None,
             auth_policy: Some(policy),
             semantic_store: None,
+            page_inbox: None,
             ai_provider: None,
+            access: Arc::new(crate::access::AccessPrincipal::owner(
+                crate::access::DEFAULT_SPACE,
+            )),
+            space_map: Arc::new(crate::access::SpaceMap::default()),
             principal,
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
@@ -148,6 +173,61 @@ impl McpServer {
         self.auth_policy = Some(policy);
         self.principal = principal;
         self
+    }
+
+    /// The v2 access principal for this server instance (see the `access`
+    /// field). Handlers use it for space and scope decisions.
+    pub fn access(&self) -> &crate::access::AccessPrincipal {
+        &self.access
+    }
+
+    /// Attach the space ↔ wiki map (chainable). The owner principal's
+    /// default space follows the map's default space.
+    pub fn with_space_map(mut self, map: crate::access::SpaceMap) -> Self {
+        if self.access.kind == crate::access::PrincipalKind::Owner {
+            self.access = Arc::new(crate::access::AccessPrincipal::owner(map.default_space()));
+        }
+        self.space_map = Arc::new(map);
+        self
+    }
+
+    /// The space ↔ wiki map in effect.
+    pub fn space_map(&self) -> &crate::access::SpaceMap {
+        &self.space_map
+    }
+
+    /// Replace the caller identity with a resolved v2 principal (chainable).
+    /// A non-owner principal always gets the auth gate switched on, even on
+    /// a server built without one, so a scoped token can never run with
+    /// owner-level dispatch.
+    pub fn with_access_principal(mut self, access: crate::access::AccessPrincipal) -> Self {
+        self.principal = access.auth_principal();
+        if access.kind != crate::access::PrincipalKind::Owner && self.auth_policy.is_none() {
+            self.auth_policy = Some(auth::AuthPolicy::default());
+        }
+        self.access = Arc::new(access);
+        self
+    }
+
+    /// The per-request view of this server (v2 P0.1). rmcp's Streamable HTTP
+    /// transport puts the HTTP request parts into the request context; when
+    /// the `/mcp` auth middleware attached a [`crate::access::RequestPrincipal`]
+    /// there, the returned clone acts as that principal. Without one (stdio,
+    /// unauthenticated loopback) the clone is unchanged (owner).
+    pub fn for_request(&self, extensions: &rmcp::model::Extensions) -> Self {
+        let parts = extensions.get::<axum::http::request::Parts>();
+        let resolved = parts
+            .and_then(|parts| parts.extensions.get::<crate::access::RequestPrincipal>())
+            .map(|rp| rp.0.as_ref().clone());
+        // v2 P1.7: the space map current at authentication time.
+        let mut this = match parts.and_then(|p| p.extensions.get::<crate::access::RequestSpaces>()) {
+            Some(spaces) => self.clone().with_space_map(spaces.0.as_ref().clone()),
+            None => self.clone(),
+        };
+        if let Some(access) = resolved {
+            this = this.with_access_principal(access);
+        }
+        this
     }
 
     /// The dispatch-time auth gate. Returns `Err(message)` when the current
@@ -212,6 +292,13 @@ impl McpServer {
                 }
             })
             .collect();
+        // Registry tokens: the registry is the source of truth, so the
+        // store-layer grant follows it exactly (grant AND revoke).
+        if self.access.kind == crate::access::PrincipalKind::Token {
+            return store
+                .sync_client_capabilities(&self.principal.id, &capabilities)
+                .map_err(|e| format!("{e}"));
+        }
         store
             .register_client_scoped(&self.principal.id, &capabilities)
             .map_err(|e| format!("{e}"))
@@ -231,6 +318,12 @@ impl McpServer {
     /// (Phase C Task C1.)
     pub fn with_semantic_store(mut self, store: Arc<crate::semantic::SemanticStore>) -> Self {
         self.semantic_store = Some(store);
+        self
+    }
+
+    /// Attach the v2 page Inbox (P0.4).
+    pub fn with_page_inbox(mut self, inbox: Arc<crate::page_inbox::PageInbox>) -> Self {
+        self.page_inbox = Some(inbox);
         self
     }
 
@@ -351,8 +444,13 @@ impl McpServer {
             web_refresh_tx: Some(web_refresh_tx),
             auth_policy: None,
             semantic_store: None,
+            page_inbox: None,
             ai_provider: None,
             principal: owner_principal(),
+            access: Arc::new(crate::access::AccessPrincipal::owner(
+                crate::access::DEFAULT_SPACE,
+            )),
+            space_map: Arc::new(crate::access::SpaceMap::default()),
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
             extraction_max_tokens: crate::extraction::DEFAULT_EXTRACTION_MAX_TOKENS,
@@ -444,10 +542,12 @@ impl ServerHandler for McpServer {
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
+        // v2 P0.2: each token sees only the tools its scopes allow.
+        let server = self.for_request(&context.extensions);
         std::future::ready(Ok(ListToolsResult {
-            tools: tools::tool_list(),
+            tools: v2::filter_tools(server.access(), tools::tool_list()),
             next_cursor: None,
             meta: None,
         }))
@@ -460,11 +560,25 @@ impl ServerHandler for McpServer {
     ) -> impl Future<Output = Result<CallToolResult, McpError>> + Send + '_ {
         let args = request.arguments.unwrap_or_default();
         let name = request.name.to_string();
-        let server = self.clone();
+        // v2 P0.1: act as whoever this HTTP request authenticated as.
+        let server = self.for_request(&context.extensions);
 
         // Task B3: enforce auth policy before dispatch (inside async block
         // so both paths return the same Future type).
         async move {
+            // v2 P0.2: a tool hidden from this token does not exist for it.
+            if !v2::tool_visible(server.access(), &name) {
+                tracing::warn!(
+                    tool = %name,
+                    principal = %server.access().name,
+                    "tool call DENIED: tool not available for this token"
+                );
+                record_call(&server, &name, CallOutcome::Denied).await;
+                return Err(McpError::invalid_params(
+                    format!("tool '{name}' is not available for this token"),
+                    None,
+                ));
+            }
             // Auth gate: check before dispatch (same method a dispatch-level
             // test drives — Task B3 / F1 fix).
             if let Err(msg) = server.check_capability(&name) {
@@ -473,6 +587,7 @@ impl ServerHandler for McpServer {
                     principal = %server.principal.id,
                     "tool call DENIED by auth policy"
                 );
+                record_call(&server, &name, CallOutcome::Denied).await;
                 return Err(McpError::internal_error(msg, None));
             }
 
@@ -493,20 +608,50 @@ impl ServerHandler for McpServer {
             // hardcoded 30 s was too short for `brain_extract` against
             // reasoning models.
             let tool_call_timeout = server.tool_call_timeout();
+            // v2: resolve + enforce spaces on the agent tools' arguments.
+            let args = match v2::prepare_args(&server, &name, args) {
+                Ok(args) => args,
+                Err(msg) => {
+                    record_call(&server, &name, CallOutcome::Denied).await;
+                    return Err(McpError::invalid_params(msg, None));
+                }
+            };
+            // v2 P2.5: keep what the activity counter needs; `server` and
+            // `name` move into the blocking task.
+            let activity_server = server.clone();
             let blocking = tokio::task::spawn_blocking(move || tools::call(&server, &name, &args));
-            let result = match tool_call_timeout {
-                Some(timeout) => tokio::time::timeout(timeout, blocking).await.map_err(|_| {
-                    McpError::internal_error(
+            let result: Result<helpers::ToolResult, McpError> = match tool_call_timeout {
+                Some(timeout) => match tokio::time::timeout(timeout, blocking).await {
+                    Ok(joined) => joined.map_err(|e| {
+                        McpError::internal_error(format!("tool task failed: {e}"), None)
+                    }),
+                    Err(_) => Err(McpError::internal_error(
                         format!(
                             "tool call timed out after {secs}s",
                             secs = timeout.as_secs()
                         ),
                         None,
-                    )
-                })?,
-                None => blocking.await,
-            }
-            .map_err(|e| McpError::internal_error(format!("tool task failed: {e}"), None))?;
+                    )),
+                },
+                None => blocking.await.map_err(|e| {
+                    McpError::internal_error(format!("tool task failed: {e}"), None)
+                }),
+            };
+            let result = match result {
+                Ok(result) => {
+                    let outcome = if result.is_error {
+                        CallOutcome::Error
+                    } else {
+                        CallOutcome::Ok
+                    };
+                    record_call(&activity_server, &name_for_status, outcome).await;
+                    result
+                }
+                Err(e) => {
+                    record_call(&activity_server, &name_for_status, CallOutcome::Error).await;
+                    return Err(e);
+                }
+            };
 
             // Send resource update notifications for ingested pages.
             if !result.notify_uris.is_empty() {
@@ -655,5 +800,31 @@ mod tests {
     fn positive_duration_is_not_zero() {
         let positive = std::time::Duration::from_secs(300);
         assert!(!positive.is_zero());
+    }
+}
+
+/// v2 P2.5: count a tool call for the calling token. Runs the SQLite write
+/// off the async workers; a failed write is logged and never fails the call.
+async fn record_call(server: &McpServer, tool: &str, outcome: CallOutcome) {
+    let Some(inbox) = server.page_inbox.clone() else {
+        return;
+    };
+    // The owner (legacy token or stdio) is "(owner)", a name no registry
+    // token can have, so it never mixes with a token named "owner".
+    let token = if server.access().kind == crate::access::PrincipalKind::Owner {
+        "(owner)".to_owned()
+    } else {
+        server.access().name.clone()
+    };
+    // Tool names come from the client: count a name that is not a tool as
+    // "unknown", so made-up names cannot add rows without limit.
+    static KNOWN: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(|| tools::tool_list().into_iter().map(|t| t.name.to_string()).collect());
+    let tool = if known.contains(tool) { tool.to_owned() } else { "unknown".to_owned() };
+    let joined = tokio::task::spawn_blocking(move || inbox.record_token_call(&token, &tool, outcome)).await;
+    match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "token activity not recorded"),
+        Err(e) => tracing::warn!(error = %e, "token activity task failed"),
     }
 }

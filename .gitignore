@@ -117,4 +117,6 @@ config/config.toml
 .github/hooks/impeccable.json
 
 # Workflow files — excluded from b9b4ymiN/brain-mcp push (no workflow scope on this token)
-.github/workflows/
+.github/workflows/*
+# v2: the image release workflow is meant to be pushed.
+!.github/workflows/release-image.yml

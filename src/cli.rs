@@ -238,6 +238,69 @@ pub enum Commands {
         #[command(subcommand)]
         action: RecoveryAction,
     },
+    /// MCP access tokens for the v2 token registry (scopes + spaces).
+    Token {
+        /// The token subcommand.
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+    /// Brain maintenance reports (v2 P2.2). Report only: never changes data.
+    Brain {
+        /// The brain subcommand.
+        #[command(subcommand)]
+        action: BrainAction,
+    },
+}
+
+/// Subcommands for `llm-wiki brain` (v2 P2.2).
+#[derive(Subcommand)]
+pub enum BrainAction {
+    /// Find duplicate and conflicting claims and write a report (JSON +
+    /// Markdown). Reads only. With `[provider] enabled = true` it also asks
+    /// the AI, but only about spaces whose outbound rule is `allow`.
+    ConsolidationReport {
+        /// Rules only; never call the AI provider.
+        #[arg(long)]
+        no_ai: bool,
+        /// Most subjects sent to the AI in one run.
+        #[arg(long, default_value_t = crate::consolidation_report::DEFAULT_MAX_AI_GROUPS)]
+        max_ai_groups: usize,
+        /// Directory for the report files (default: <state_dir>/reports/consolidation).
+        #[arg(long)]
+        out: Option<String>,
+        /// Output format on stdout: text | json
+        #[arg(long)]
+        format: Option<String>,
+    },
+}
+
+/// Subcommands for `llm-wiki token` (v2 P0.1).
+#[derive(Subcommand)]
+pub enum TokenAction {
+    /// Generate a new random token. Prints the token ONCE (give it to the
+    /// client) and a `[[tokens]]` block with only its SHA-256 hash to paste
+    /// into the access file. The token itself is never written anywhere.
+    New {
+        /// Client name, e.g. `claude-code` (a-z, 0-9, '-', '_').
+        #[arg(long)]
+        name: String,
+        /// Comma-separated scopes: read, propose, confirm, extract, admin.
+        #[arg(long, default_value = "read,propose")]
+        scopes: String,
+        /// Comma-separated spaces, or `*` for all.
+        #[arg(long, default_value = "personal")]
+        spaces: String,
+    },
+    /// Print the SHA-256 of an existing token read from stdin (one line), to
+    /// move a legacy `BRAIN_MCP_TOKENS` entry into the registry without
+    /// re-issuing it.
+    Hash,
+    /// Validate an access file and list its tokens (names, scopes, spaces —
+    /// never hashes).
+    Check {
+        /// Path to the access file.
+        path: std::path::PathBuf,
+    },
 }
 
 /// Subcommands for `llm-wiki recovery` (Phase F3.1 + F3.2).
@@ -295,15 +358,15 @@ pub enum RecoveryAction {
         #[arg(long)]
         format: Option<String>,
     },
-    /// Plan, execute, or roll back a schema upgrade (Task F3.3). Today the
-    /// only supported migration is `2 → 3`, a noop placeholder that proves
-    /// the upgrade-path infrastructure end-to-end (transactional step
-    /// execution + atomic marker rewrite + reversible rollback).
+    /// Plan, execute, or roll back a schema upgrade of the semantic store
+    /// (Task F3.3). Supported paths: 2→3, 3→4, 4→5, 5→6 (v2 spaces).
     ///
-    /// Default behaviour: plan + execute the upgrade in one shot. Use
+    /// Default behaviour: plan + execute the upgrade in one shot. With no
+    /// `--from`/`--to`, it upgrades one version at a time up to this
+    /// binary's version (v2 P2.4: a v3 store goes 3→4→5→6). Use
     /// `--dry-run` to print the plan without touching disk; use `--rollback`
-    /// to reverse a previously-applied plan (rewinds the marker + DB meta
-    /// row back to `--from`).
+    /// to reverse an applied upgrade (store at `--to`, default its current
+    /// version; goes back to `--from`, default one version lower).
     Upgrade {
         /// Schema version to upgrade FROM. Defaults to the live marker's
         /// `schema_version` (the only sensible value — planning against a
