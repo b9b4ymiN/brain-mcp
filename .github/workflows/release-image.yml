@@ -4,6 +4,9 @@
 # - Push a tag `v<digit>...` (e.g. v2.0.0-rc.1): image tags `2.0.0-rc.1` and, for a
 #   tag without `-`, also `2.0` and `latest`. A GitHub release is created
 #   for the tag (marked pre-release when the tag has a `-`).
+#   A release published by hand in the GitHub web page (Releases > Draft a
+#   new release > new tag v2.0.0-rc.1 on branch v2) also starts it; the
+#   image line is added to that release.
 # - Run it by hand (Actions > release-image > Run workflow) on any branch:
 #   image tag `<branch>` and `sha-<short sha>`, no GitHub release.
 #
@@ -158,5 +161,14 @@ jobs:
               docker pull ${image}
 
           Deploy steps: docs/v2/README.md. Store upgrade: docs/guides/v2-upgrade-runbook.md."
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$TAG" --notes "$notes" --generate-notes $pre
+          # A release made by hand in the GitHub web page (which also makes
+          # the tag) already exists: add the image line to it instead.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            old="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body)"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "${notes}
+
+          ${old}"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$TAG" --notes "$notes" --generate-notes $pre
+          fi
