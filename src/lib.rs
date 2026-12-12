@@ -89,6 +89,7 @@ pub mod search;
 pub mod semantic;
 /// HTTP and stdio server entry points.
 pub mod server;
+pub mod session_summary;
 /// Slug validation, resolution, and URI parsing.
 pub mod slug;
 pub mod snippet;

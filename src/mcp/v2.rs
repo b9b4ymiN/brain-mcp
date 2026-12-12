@@ -471,6 +471,67 @@ fn claim_item(hit: &crate::semantic::ClaimSearchHit, valid: bool) -> Value {
     })
 }
 
+/// `brain_propose {kind: "session_summary", summary, title?, session_id?,
+/// space?}` (v2 P1.6): cap per token per day → secret filter → page Inbox.
+/// `space` was resolved and checked by [`prepare_args`].
+pub fn handle_session_summary(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    use crate::session_summary as ss;
+    let Some(inbox) = &server.page_inbox else {
+        return Err("session summaries need the page inbox (not enabled on this server)".to_owned());
+    };
+    let summary = arg_str_req(args, "summary")?;
+    if summary.trim().is_empty() {
+        return Err("summary must not be empty".to_owned());
+    }
+    if summary.len() > ss::MAX_SUMMARY_BYTES {
+        return Err(format!(
+            "summary is {} bytes; the limit is {}",
+            summary.len(),
+            ss::MAX_SUMMARY_BYTES
+        ));
+    }
+    let space = arg_str(args, "space").unwrap_or_else(|| server.access().default_space.clone());
+    server.require_space(&space)?;
+    let wiki = server
+        .wiki_of_space(&space)
+        .ok_or_else(|| format!("space '{space}' has no wiki"))?;
+    let label = server.access().label();
+    let (clean, redacted) = ss::redact(&summary);
+    let now = chrono::Utc::now();
+    let session_id = arg_str(args, "session_id");
+    let title = arg_str(args, "title")
+        .map(|t| ss::redact(&t).0)
+        .unwrap_or_else(|| format!("Session summary {}", now.format("%Y-%m-%d %H:%M UTC")));
+    let short = uuid::Uuid::now_v7().simple().to_string();
+    let uri = format!(
+        "wiki://{wiki}/sessions/{}-{}",
+        now.format("%Y-%m-%d-%H%M%S"),
+        &short[short.len() - 6..]
+    );
+    let content = ss::page_content(&title, &clean, &label, session_id.as_deref());
+    let cap = ss::daily_cap();
+    match inbox
+        .insert_capped(&label, &space, &wiki, &uri, &content, ss::REASON, cap)
+        .map_err(|e| format!("{e}"))?
+    {
+        Ok(p) => {
+            let payload = serde_json::json!({
+                "status": "proposed",
+                "proposal_id": p.proposal_id,
+                "uri": p.uri,
+                "space": p.space,
+                "reason": ss::REASON,
+                "redacted": redacted,
+                "daily_cap": cap,
+            });
+            ok_text(serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?)
+        }
+        Err(count) => Err(format!(
+            "daily cap reached: {label} already sent {count} session summaries today (UTC); the cap is {cap}"
+        )),
+    }
+}
+
 /// Frontmatter-only page for `brain_propose {uri, type?, title?}` without
 /// `content` (replaces `wiki_content_new` for agents, which wrote to disk
 /// without the write policy).

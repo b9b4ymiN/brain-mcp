@@ -222,6 +222,54 @@ impl PageInbox {
             .ok_or_else(|| anyhow!("page proposal {id} vanished after insert"))
     }
 
+    /// Insert a proposal unless `proposer` already has `cap` proposals with
+    /// this `reason` created on the current UTC day (v2 P1.6 daily cap for
+    /// session summaries). Count and insert happen under one lock, so two
+    /// concurrent calls cannot both take the last slot. `Err(count)` when
+    /// the cap is reached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_capped(
+        &self,
+        proposer: &str,
+        space: &str,
+        wiki: &str,
+        uri: &str,
+        content: &str,
+        reason: &str,
+        cap: usize,
+    ) -> Result<std::result::Result<PageProposal, usize>> {
+        let _guard = self.lock.lock();
+        let conn = self.conn()?;
+        let now = Utc::now();
+        let day = now.format("%Y-%m-%d").to_string();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM page_proposals WHERE proposer=?1 AND reason=?2 AND substr(created_at,1,10)=?3",
+            params![proposer, reason, day],
+            |r| r.get(0),
+        )?;
+        let count = count as usize;
+        if count >= cap {
+            return Ok(Err(count));
+        }
+        let id = Uuid::now_v7().to_string();
+        let at = now.to_rfc3339();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO page_proposals(proposal_id,created_at,proposer,space,wiki,uri,content,base_sha256,reason,status)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,'proposed')",
+            params![id, at, proposer, space, wiki, uri, content, reason],
+        )?;
+        tx.execute(
+            "INSERT INTO page_audit(at,actor,action,space,uri,proposal_id,commit_sha) VALUES (?1,?2,'propose',?3,?4,?5,NULL)",
+            params![at, proposer, space, uri, id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        Ok(Ok(self
+            .get(&id)?
+            .ok_or_else(|| anyhow!("page proposal {id} vanished after insert"))?))
+    }
+
     /// Record a write that happened without a proposal (auto-pass).
     pub fn audit_auto_write(
         &self,
