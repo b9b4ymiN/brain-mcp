@@ -384,14 +384,9 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
     if let Some(store) = &server.semantic_store {
         // P0.3: claims are filtered by space inside the query. A token
         // reads only its granted spaces; `spaces` narrows that further.
-        let claim_spaces: Option<Vec<String>> = match (server.claim_read_filter(), requested_spaces(args)) {
-            (None, None) => None,
-            (None, Some(wanted)) => Some(wanted),
-            (Some(granted), None) => Some(granted),
-            (Some(granted), Some(wanted)) => {
-                Some(granted.into_iter().filter(|s| wanted.contains(s)).collect())
-            }
-        };
+        // P1.7: only spaces that exist now (granted ∩ requested ∩ has a
+        // wiki), so a space removed in the Console drops out of recall.
+        let claim_spaces: Option<Vec<String>> = Some(spaces.clone());
         // Fetch extra so the valid-time filter does not starve the list.
         let hits = store
             .search_claims_in_spaces(&query, None, claim_spaces.as_deref(), top_k * 3)

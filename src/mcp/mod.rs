@@ -214,14 +214,19 @@ impl McpServer {
     /// there, the returned clone acts as that principal. Without one (stdio,
     /// unauthenticated loopback) the clone is unchanged (owner).
     pub fn for_request(&self, extensions: &rmcp::model::Extensions) -> Self {
-        let resolved = extensions
-            .get::<axum::http::request::Parts>()
+        let parts = extensions.get::<axum::http::request::Parts>();
+        let resolved = parts
             .and_then(|parts| parts.extensions.get::<crate::access::RequestPrincipal>())
             .map(|rp| rp.0.as_ref().clone());
-        match resolved {
-            Some(access) => self.clone().with_access_principal(access),
+        // v2 P1.7: the space map current at authentication time.
+        let mut this = match parts.and_then(|p| p.extensions.get::<crate::access::RequestSpaces>()) {
+            Some(spaces) => self.clone().with_space_map(spaces.0.as_ref().clone()),
             None => self.clone(),
+        };
+        if let Some(access) = resolved {
+            this = this.with_access_principal(access);
         }
+        this
     }
 
     /// The dispatch-time auth gate. Returns `Err(message)` when the current

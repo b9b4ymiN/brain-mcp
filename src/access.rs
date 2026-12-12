@@ -308,6 +308,9 @@ pub struct AccessRegistry {
     spaces: SpaceMap,
     tokens: Vec<LoadedToken>,
     cloudflare_access: Option<crate::cf_access::CfAccessConfig>,
+    /// The parsed file this registry was built from (v2 P1.7: the Console
+    /// edits a copy of it and swaps in a new registry).
+    source: AccessFile,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +337,7 @@ impl AccessRegistry {
 
     /// Validate an already-parsed registry.
     pub fn from_file(file: AccessFile) -> Result<Self, String> {
+        let source = file.clone();
         let default_space = file
             .default_space
             .clone()
@@ -439,7 +443,13 @@ impl AccessRegistry {
             spaces,
             tokens,
             cloudflare_access,
+            source,
         })
+    }
+
+    /// The file this registry was built from.
+    pub fn source(&self) -> &AccessFile {
+        &self.source
     }
 
     /// The configured space ↔ wiki map.
@@ -654,6 +664,12 @@ impl AccessPrincipal {
 /// unauthenticated loopback HTTP) the server acts as the owner.
 #[derive(Clone, Debug)]
 pub struct RequestPrincipal(pub std::sync::Arc<AccessPrincipal>);
+
+/// v2 P1.7: the space map in effect when the request was authenticated
+/// (the registry can change while the server runs). Attached next to
+/// [`RequestPrincipal`] by the `/mcp` auth middleware.
+#[derive(Clone, Debug)]
+pub struct RequestSpaces(pub std::sync::Arc<SpaceMap>);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 

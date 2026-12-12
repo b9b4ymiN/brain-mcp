@@ -579,14 +579,18 @@ impl ServeConfig {
     pub fn resolve_mcp_auth(&self) -> anyhow::Result<crate::mcp::bearer_auth::McpAuth> {
         let legacy_tokens = self.parse_mcp_tokens();
         let registry = match self.resolve_mcp_access_file() {
-            Some(path) => Some(crate::access::AccessRegistry::load(&path)?),
+            Some(path) => Some(crate::access_live::LiveRegistry::new(
+                crate::access::AccessRegistry::load(&path)?,
+                Some(path),
+            )),
             None => None,
         };
-        let default_space = registry
+        let snapshot = registry.as_ref().map(|r| r.current());
+        let default_space = snapshot
             .as_ref()
             .map(|r| r.default_space().to_owned())
             .unwrap_or_else(|| crate::access::DEFAULT_SPACE.to_owned());
-        let cf_access = match registry.as_ref().and_then(|r| r.cloudflare_access()) {
+        let cf_access = match snapshot.as_ref().and_then(|r| r.cloudflare_access()) {
             Some(cfg) => Some(std::sync::Arc::new(
                 crate::cf_access::CfAccessVerifier::new(cfg.clone())
                     .map_err(|e| anyhow::anyhow!("cloudflare_access: {e}"))?,

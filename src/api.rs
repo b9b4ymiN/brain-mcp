@@ -177,6 +177,8 @@ pub struct ConsoleApiState {
     pub engine: Option<Arc<crate::engine::WikiEngine>>,
     /// v2 P0.4 page Inbox (`/pages/*` routes). `None` → those routes 404.
     pub page_inbox: Option<Arc<crate::page_inbox::PageInbox>>,
+    /// v2 P1.7 live token registry (`/access*` routes). `None` → 404.
+    pub access_registry: Option<crate::access_live::LiveRegistry>,
 }
 
 impl ConsoleApiState {
@@ -230,6 +232,7 @@ impl ConsoleApiState {
             subject_validator: None, // Phase 1.5 — set via with_subject_validator
             engine: None,            // Console-expansion — set via with_engine builder
             page_inbox: None,        // v2 P0.4 — set via with_page_inbox builder
+            access_registry: None,   // v2 P1.7 — set via with_access_registry
         }
     }
 
@@ -262,6 +265,11 @@ impl ConsoleApiState {
     /// reject agent page proposals.
     pub fn with_page_inbox(mut self, inbox: Arc<crate::page_inbox::PageInbox>) -> Self {
         self.page_inbox = Some(inbox);
+        self
+    }
+
+    pub fn with_access_registry(mut self, registry: crate::access_live::LiveRegistry) -> Self {
+        self.access_registry = Some(registry);
         self
     }
 
@@ -351,6 +359,15 @@ pub fn router(state: ConsoleApiState) -> Router {
         .route("/pages/audit", get(pages_audit))
         .route("/pages/inbox/{proposal_id}/approve", post(pages_approve))
         .route("/pages/inbox/{proposal_id}/reject", post(pages_reject))
+        .route("/access", get(access_get))
+        .route("/access/reload", post(access_reload))
+        .route("/access/spaces", post(access_space_add))
+        .route("/access/spaces/{name}/policy", post(access_space_policy))
+        .route("/access/spaces/{name}/remove", post(access_space_remove))
+        .route("/access/tokens", post(access_token_create))
+        .route("/access/tokens/{name}", post(access_token_update))
+        .route("/access/tokens/{name}/rotate", post(access_token_rotate))
+        .route("/access/tokens/{name}/delete", post(access_token_delete))
         .route("/galaxy", get(galaxy))
         // Console-expansion (2026-07-25) — engine-backed read surfaces.
         .route("/status", get(status))
@@ -2168,5 +2185,423 @@ mod tests {
             Some("xyz")
         );
         assert_eq!(cookie_value("other=1", "brain_console_session"), None);
+    }
+}
+
+
+// ── v2 P1.7: spaces, tokens and policy from the Console ──────────────────────
+//
+// Every change goes through `LiveRegistry::update` (validate → write file →
+// swap), so `/mcp` sees it on the next request with no restart. Changes
+// need a recent login (same freshness window as hard purge) because they
+// issue or widen credentials. Plaintext tokens are returned once and never
+// stored or logged.
+
+fn access_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    (
+        status,
+        Json(json!({"error": "access", "message": message.to_string()})),
+    )
+        .into_response()
+}
+
+fn access_parts(
+    state: &ConsoleApiState,
+) -> Result<(crate::access_live::LiveRegistry, Arc<crate::engine::WikiEngine>), Response> {
+    let Some(registry) = state.access_registry.clone() else {
+        return Err(access_error(
+            StatusCode::NOT_FOUND,
+            "token registry not configured (set BRAIN_MCP_ACCESS_FILE or [serve] mcp_access_file)",
+        ));
+    };
+    let Some(engine) = state.engine.clone() else {
+        return Err(access_error(StatusCode::NOT_FOUND, "engine not attached"));
+    };
+    Ok((registry, engine))
+}
+
+fn parse_page_write(raw: &str) -> Result<crate::access::PageWrite, String> {
+    match raw {
+        "auto" => Ok(crate::access::PageWrite::Auto),
+        "inbox" => Ok(crate::access::PageWrite::Inbox),
+        other => Err(format!("page_write must be 'auto' or 'inbox', got '{other}'")),
+    }
+}
+
+/// Spaces + tokens view. Never includes a token hash.
+fn access_view(registry: &crate::access_live::LiveRegistry, engine: &crate::engine::WikiEngine) -> Value {
+    let reg = registry.current();
+    let map = reg.space_map();
+    let (wikis, default_wiki, paths) = {
+        let st = engine.state.read();
+        let mut wikis: Vec<String> = st.spaces.keys().cloned().collect();
+        wikis.sort();
+        let paths: HashMap<String, String> = st
+            .spaces
+            .iter()
+            .map(|(k, v)| (k.clone(), v.repo_root.display().to_string()))
+            .collect();
+        (wikis, st.default_wiki_name().to_owned(), paths)
+    };
+    let mut names: std::collections::BTreeSet<String> =
+        map.known_spaces(&wikis, &default_wiki).into_iter().collect();
+    names.insert(reg.default_space().to_owned());
+    for def in &reg.source().spaces {
+        names.insert(def.name.clone());
+    }
+    let spaces: Vec<Value> = names
+        .into_iter()
+        .filter(|n| !n.starts_with("unmapped:"))
+        .map(|name| {
+            let wiki = map.wiki_for_space(&name, &wikis, &default_wiki);
+            let tokens: Vec<&str> = reg
+                .entries()
+                .filter(|t| t.spaces.iter().any(|s| s == &name || s == "*"))
+                .map(|t| t.name.as_str())
+                .collect();
+            json!({
+                "name": name,
+                "default": name == reg.default_space(),
+                "wiki": wiki,
+                "path": wiki.as_ref().and_then(|w| paths.get(w)),
+                "page_write": map.page_write(&name).as_str(),
+                "tokens": tokens,
+            })
+        })
+        .collect();
+    let tokens: Vec<crate::access_live::TokenView> =
+        reg.entries().map(crate::access_live::TokenView::from).collect();
+    json!({
+        "file": registry.path().map(|p| p.display().to_string()),
+        "default_space": reg.default_space(),
+        "scopes": ["read", "propose", "confirm", "admin"],
+        "spaces": spaces,
+        "tokens": tokens,
+    })
+}
+
+async fn access_get(State(state): State<ConsoleApiState>, _session: AuthSession) -> Response {
+    match access_parts(&state) {
+        Ok((registry, engine)) => Json(access_view(&registry, &engine)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn access_reload(State(state): State<ConsoleApiState>, session: CsrfSession) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match registry.reload() {
+        Ok(()) => {
+            tracing::info!("console: token registry reloaded from disk");
+            Json(access_view(&registry, &engine)).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SpaceAddBody {
+    name: String,
+    #[serde(default)]
+    page_write: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn access_space_add(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Json(body): Json<SpaceAddBody>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let page_write = match body.page_write.as_deref().map(parse_page_write).transpose() {
+        Ok(p) => p,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    let name = body.name.trim().to_owned();
+    if let Err(e) = registry.update(|f| crate::access_live::add_space(f, &name, page_write)) {
+        return access_error(StatusCode::CONFLICT, e);
+    }
+    // Create (or re-register) the wiki next to the default wiki and mount
+    // it in the running engine. Re-adding a removed space reuses its files.
+    let engine2 = engine.clone();
+    let name2 = name.clone();
+    let description = body.description.clone();
+    let created = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let (mounted, config_path, root) = {
+            let st = engine2.state.read();
+            let root = st
+                .spaces
+                .get(st.default_wiki_name())
+                .and_then(|c| c.repo_root.parent().map(|p| p.to_path_buf()))
+                .ok_or_else(|| anyhow::anyhow!("cannot find the default wiki's folder"))?;
+            (st.spaces.contains_key(&name2), st.config_path.clone(), root)
+        };
+        let path = root.join(&name2);
+        if !mounted {
+            crate::ops::spaces_create(
+                &path,
+                &name2,
+                description.as_deref(),
+                false,
+                false,
+                &config_path,
+                Some(&engine2),
+                None,
+            )?;
+        }
+        Ok(path.display().to_string())
+    })
+    .await;
+    match created {
+        Ok(Ok(path)) => {
+            tracing::info!(space = %name, %path, "console: space added");
+            let mut view = access_view(&registry, &engine);
+            view["added"] = json!({"space": name, "path": path});
+            Json(view).into_response()
+        }
+        other => {
+            let _ = registry.update(|f| crate::access_live::remove_space(f, &name).map(|_| ()));
+            let msg = match other {
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+                Ok(Ok(_)) => unreachable!(),
+            };
+            access_error(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot create the space's wiki: {msg}"))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SpacePolicyBody {
+    page_write: String,
+}
+
+async fn access_space_policy(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+    Json(body): Json<SpacePolicyBody>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let policy = match parse_page_write(&body.page_write) {
+        Ok(p) => p,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    match registry.update(|f| crate::access_live::set_space_policy(f, &name, policy)) {
+        Ok(()) => {
+            tracing::info!(space = %name, page_write = policy.as_str(), "console: space policy changed");
+            Json(access_view(&registry, &engine)).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn access_space_remove(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let wiki = {
+        let st = engine.state.read();
+        let mut wikis: Vec<String> = st.spaces.keys().cloned().collect();
+        wikis.sort();
+        registry
+            .current()
+            .space_map()
+            .wiki_for_space(&name, &wikis, st.default_wiki_name())
+            .map(|w| (w.clone(), st.spaces.get(&w).map(|c| c.repo_root.display().to_string())))
+    };
+    let touched = match registry.update(|f| crate::access_live::remove_space(f, &name)) {
+        Ok(t) => t,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    // Unmount + unregister the wiki; its files and Git history stay.
+    let mut kept_at = None;
+    if let Some((wiki, path)) = wiki {
+        let engine2 = engine.clone();
+        let w = wiki.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let config_path = engine2.state.read().config_path.clone();
+            crate::ops::spaces_remove(&w, false, &config_path, Some(&engine2))
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => kept_at = path,
+            Ok(Err(e)) => {
+                return access_error(
+                    StatusCode::CONFLICT,
+                    format!("space removed from the registry, but the wiki '{wiki}' could not be unmounted: {e}"),
+                );
+            }
+            Err(e) => return access_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    }
+    tracing::info!(space = %name, tokens = ?touched, "console: space removed (files kept)");
+    let mut view = access_view(&registry, &engine);
+    view["removed"] = json!({"space": name, "tokens_changed": touched, "files_kept_at": kept_at});
+    Json(view).into_response()
+}
+
+#[derive(Deserialize)]
+struct TokenCreateBody {
+    name: String,
+    scopes: Vec<String>,
+    spaces: Vec<String>,
+    #[serde(default)]
+    default_space: Option<String>,
+}
+
+async fn access_token_create(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Json(body): Json<TokenCreateBody>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let scopes = match crate::access_live::parse_scopes(&body.scopes) {
+        Ok(s) => s,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    let name = body.name.trim().to_owned();
+    let result = registry.update(|f| {
+        crate::access_live::create_token(f, &name, scopes, body.spaces.clone(), body.default_space.clone())
+    });
+    match result {
+        Ok(token) => {
+            tracing::info!(token_name = %name, "console: token created");
+            let mut view = access_view(&registry, &engine);
+            view["created"] = json!({
+                "name": name,
+                "token": token,
+                "note": "Copy this token now. It is shown once and is not stored; only its SHA-256 is kept.",
+            });
+            Json(view).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenUpdateBody {
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    spaces: Option<Vec<String>>,
+    /// `""` clears it.
+    #[serde(default)]
+    default_space: Option<String>,
+    #[serde(default)]
+    disabled: Option<bool>,
+}
+
+async fn access_token_update(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+    Json(body): Json<TokenUpdateBody>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let scopes = match body.scopes.as_deref().map(crate::access_live::parse_scopes).transpose() {
+        Ok(s) => s,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    let change = crate::access_live::TokenChange {
+        scopes,
+        spaces: body.spaces,
+        default_space: body
+            .default_space
+            .map(|d| if d.trim().is_empty() { None } else { Some(d.trim().to_owned()) }),
+        disabled: body.disabled,
+    };
+    match registry.update(|f| crate::access_live::update_token(f, &name, change)) {
+        Ok(()) => {
+            tracing::info!(token_name = %name, "console: token changed");
+            Json(access_view(&registry, &engine)).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn access_token_rotate(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match registry.update(|f| crate::access_live::rotate_token(f, &name)) {
+        Ok(token) => {
+            tracing::info!(token_name = %name, "console: token rotated");
+            let mut view = access_view(&registry, &engine);
+            view["created"] = json!({
+                "name": name,
+                "token": token,
+                "note": "The old token stopped working. Copy the new one now; it is shown once.",
+            });
+            Json(view).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn access_token_delete(
+    State(state): State<ConsoleApiState>,
+    session: CsrfSession,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(e) = session.require_purge_freshness(&state) {
+        return e.into_response();
+    }
+    let (registry, engine) = match access_parts(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match registry.update(|f| crate::access_live::delete_token(f, &name)) {
+        Ok(()) => {
+            tracing::info!(token_name = %name, "console: token deleted");
+            Json(access_view(&registry, &engine)).into_response()
+        }
+        Err(e) => access_error(StatusCode::BAD_REQUEST, e),
     }
 }

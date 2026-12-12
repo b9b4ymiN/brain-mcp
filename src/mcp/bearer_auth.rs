@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 // Reuse the audited constant-time compare from src/api.rs (login path).
 // Adding a new dep (`subtle`) for one compare would be needless scope.
-use crate::access::{AccessPrincipal, AccessRegistry, RequestPrincipal};
+use crate::access::{AccessPrincipal, RequestPrincipal};
 use crate::api::constant_time_eq;
 
 /// Build the axum middleware layer. The token list is captured by reference
@@ -112,8 +112,9 @@ async fn require_bearer(
 pub struct McpAuth {
     /// Legacy plain tokens (owner).
     pub legacy_tokens: Vec<String>,
-    /// Token registry, if configured.
-    pub registry: Option<AccessRegistry>,
+    /// Token registry, if configured. Live: the Console can change it while
+    /// the server runs (v2 P1.7); every request reads the current one.
+    pub registry: Option<crate::access_live::LiveRegistry>,
     /// Default space used for the owner principal.
     pub default_space: String,
     /// v2 P0.6: Cloudflare Access JWT verifier (from the registry's
@@ -128,7 +129,7 @@ impl McpAuth {
             || self
                 .registry
                 .as_ref()
-                .is_some_and(|r| r.enabled_count() > 0)
+                .is_some_and(|r| r.current().enabled_count() > 0)
     }
 
     /// v2 P0.6: verify a `Cf-Access-Jwt-Assertion` value and map its
@@ -141,7 +142,7 @@ impl McpAuth {
         let identity = verifier.verify(jwt).await?;
         self.registry
             .as_ref()
-            .and_then(|r| r.principal_for_identity(&identity.candidates()))
+            .and_then(|r| r.current().principal_for_identity(&identity.candidates()))
             .ok_or_else(|| "Cloudflare Access identity is not in the token registry".to_owned())
     }
 
@@ -161,7 +162,7 @@ impl McpAuth {
         let registry_match = self
             .registry
             .as_ref()
-            .and_then(|r| r.resolve_bearer(presented));
+            .and_then(|r| r.current().resolve_bearer(presented));
         if legacy_match {
             return Some(AccessPrincipal::owner(self.owner_default_space()));
         }
@@ -256,6 +257,12 @@ async fn require_principal(
     tracing::debug!(principal = %principal.name, "mcp auth: authenticated");
     req.extensions_mut()
         .insert(RequestPrincipal(Arc::new(principal)));
+    if let Some(registry) = &auth.registry {
+        req.extensions_mut()
+            .insert(crate::access::RequestSpaces(Arc::new(
+                registry.current().space_map().clone(),
+            )));
+    }
     next.run(req).await
 }
 

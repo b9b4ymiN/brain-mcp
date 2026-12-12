@@ -25,7 +25,7 @@ fn harness_with_personal_approver() -> Harness {
     );
     h.auth = Arc::new(McpAuth {
         legacy_tokens: vec![OWNER_LEGACY.to_owned()],
-        registry: Some(AccessRegistry::from_toml(&toml).unwrap()),
+        registry: Some(AccessRegistry::from_toml(&toml).unwrap().into()),
         default_space: "personal".to_owned(),
         cf_access: None,
     });

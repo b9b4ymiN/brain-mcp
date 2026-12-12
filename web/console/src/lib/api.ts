@@ -36,12 +36,15 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | { [k: s
 export class ApiError extends Error {
   readonly status: number
   readonly code: string
+  /** Human-readable `message` from the error body, when the route sends one. */
+  readonly detail: string | null
 
-  constructor(status: number, code: string) {
+  constructor(status: number, code: string, detail: string | null = null) {
     super(`API ${status}: ${code}`)
     this.name = 'ApiError'
     this.status = status
     this.code = code
+    this.detail = detail
   }
 }
 
@@ -195,7 +198,14 @@ async function request<T>(opts: RequestOptions): Promise<T> {
       typeof (payload as { error?: unknown }).error === 'string'
         ? ((payload as { error: string }).error)
         : codeForStatus(response.status)
-    throw new ApiError(response.status, code)
+    const detail =
+      typeof payload === 'object' &&
+      payload !== null &&
+      'message' in payload &&
+      typeof (payload as { message?: unknown }).message === 'string'
+        ? ((payload as { message: string }).message)
+        : null
+    throw new ApiError(response.status, code, detail)
   }
 
   return payload as T
@@ -1230,4 +1240,87 @@ export async function reauth(credentials: {
  */
 export function events(): EventSource {
   return new EventSource(`${API_BASE}/events`, { withCredentials: true })
+}
+
+
+// ── v2 P1.7: spaces, tokens and page-write policy ──────────────────────────
+
+export type PageWrite = 'auto' | 'inbox'
+
+export interface AccessSpace {
+  name: string
+  default: boolean
+  wiki: string | null
+  path: string | null
+  page_write: PageWrite
+  tokens: string[]
+}
+
+export interface AccessToken {
+  name: string
+  scopes: string[]
+  spaces: string[]
+  default_space: string | null
+  disabled: boolean
+  has_bearer: boolean
+  access_identities: string[]
+}
+
+export interface AccessView {
+  file: string | null
+  default_space: string
+  scopes: string[]
+  spaces: AccessSpace[]
+  tokens: AccessToken[]
+  /** Present once after create/rotate: the plaintext token. Never stored. */
+  created?: { name: string; token: string; note: string }
+  added?: { space: string; path: string }
+  removed?: { space: string; tokens_changed: string[]; files_kept_at: string | null }
+}
+
+/** `GET /access` — spaces + tokens (never a hash). Session only. */
+export async function accessGet(): Promise<AccessView> {
+  return request<AccessView>({ method: 'GET', path: '/access' })
+}
+
+function accessPost(path: string, body: unknown = {}): Promise<AccessView> {
+  return request<AccessView>({ method: 'POST', path, body, csrf: true })
+}
+
+/** Add a space (creates its wiki next to the default wiki). Needs recent re-auth. */
+export function accessSpaceAdd(name: string, pageWrite: PageWrite): Promise<AccessView> {
+  return accessPost('/access/spaces', { name, page_write: pageWrite })
+}
+
+export function accessSpacePolicy(name: string, pageWrite: PageWrite): Promise<AccessView> {
+  return accessPost(`/access/spaces/${encodeURIComponent(name)}/policy`, { page_write: pageWrite })
+}
+
+/** Remove a space from the registry and unmount its wiki. Files stay in Git. */
+export function accessSpaceRemove(name: string): Promise<AccessView> {
+  return accessPost(`/access/spaces/${encodeURIComponent(name)}/remove`)
+}
+
+export function accessTokenCreate(body: {
+  name: string
+  scopes: string[]
+  spaces: string[]
+  default_space?: string
+}): Promise<AccessView> {
+  return accessPost('/access/tokens', body)
+}
+
+export function accessTokenUpdate(
+  name: string,
+  change: { scopes?: string[]; spaces?: string[]; default_space?: string; disabled?: boolean },
+): Promise<AccessView> {
+  return accessPost(`/access/tokens/${encodeURIComponent(name)}`, change)
+}
+
+export function accessTokenRotate(name: string): Promise<AccessView> {
+  return accessPost(`/access/tokens/${encodeURIComponent(name)}/rotate`)
+}
+
+export function accessTokenDelete(name: string): Promise<AccessView> {
+  return accessPost(`/access/tokens/${encodeURIComponent(name)}/delete`)
 }

@@ -227,6 +227,11 @@ impl WikiEngine {
         let ctx = mount_space(entry, &engine.state_dir, &engine.config)?;
         tracing::info!(wiki = %entry.name, "reload: mounted");
         engine.spaces.insert(entry.name.clone(), Arc::new(ctx));
+        // Keep the in-memory config in step so `wiki://<name>/...` URIs
+        // resolve to the new wiki (v2 P1.7; before, they fell back to the
+        // default wiki until a restart).
+        engine.config.wikis.retain(|w| w.name != entry.name);
+        engine.config.wikis.push(entry.clone());
         Ok(())
     }
 
@@ -241,6 +246,7 @@ impl WikiEngine {
         if engine.spaces.remove(name).is_none() {
             anyhow::bail!("wiki \"{name}\" is not mounted");
         }
+        engine.config.wikis.retain(|w| w.name != name);
         tracing::info!(wiki = %name, "reload: unmounted");
         Ok(())
     }

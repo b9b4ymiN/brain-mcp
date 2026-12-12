@@ -175,6 +175,9 @@ async fn serve_http(
         };
         tracing::info!(username_source, "console bootstrap credentials resolved");
     }
+    // Resolved before the Console so both share the live token registry
+    // (v2 P1.7: the Console edits it, `/mcp` reads it per request).
+    let mcp_auth = Arc::new(serve_cfg.resolve_mcp_auth()?);
     let console_api = match (resolved_creds, server.semantic_store.clone()) {
         (Some(creds), Some(store)) => {
             tracing::info!(
@@ -210,6 +213,9 @@ async fn serve_http(
                 if let Some(inbox) = &server.page_inbox {
                     state = state.with_page_inbox(inbox.clone());
                 }
+                if let Some(registry) = &mcp_auth.registry {
+                    state = state.with_access_registry(registry.clone());
+                }
                 if let Some(p) = &console_provider {
                     state = state.with_ai_provider(p.clone());
                 }
@@ -235,16 +241,15 @@ async fn serve_http(
     // registry (scoped principals). Nothing configured + loopback = backward
     // compat (no auth). Nothing configured + non-loopback bind = fail-closed
     // (resolve_mcp_auth already errored).
-    let mcp_auth = Arc::new(serve_cfg.resolve_mcp_auth()?);
     // v2: the registry's space ↔ wiki map drives space checks in tools.
     let server = match &mcp_auth.registry {
-        Some(registry) => server.with_space_map(registry.space_map().clone()),
+        Some(registry) => server.with_space_map(registry.current().space_map().clone()),
         None => server,
     };
     if let Some(registry) = &mcp_auth.registry {
         tracing::info!(
-            tokens = registry.enabled_count(),
-            default_space = registry.default_space(),
+            tokens = registry.current().enabled_count(),
+            default_space = registry.current().default_space(),
             "MCP token registry loaded"
         );
     }

@@ -107,7 +107,7 @@ fn cf_harness() -> Harness {
             .unwrap();
     h.auth = Arc::new(McpAuth {
         legacy_tokens: vec![OWNER_LEGACY.to_owned()],
-        registry: Some(registry),
+        registry: Some(registry.into()),
         default_space: "personal".to_owned(),
         cf_access: Some(Arc::new(verifier)),
     });

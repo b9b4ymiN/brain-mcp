@@ -100,7 +100,7 @@ pub fn harness_with_tokenizer(tokenizer: Option<&str>) -> Harness {
         .with_auth_policy(AuthPolicy::default(), llm_wiki::mcp::owner_principal());
     let auth = Arc::new(McpAuth {
         legacy_tokens: vec![OWNER_LEGACY.to_owned()],
-        registry: Some(AccessRegistry::from_toml(&registry_toml()).unwrap()),
+        registry: Some(AccessRegistry::from_toml(&registry_toml()).unwrap().into()),
         default_space: "personal".to_owned(),
         cf_access: None,
     });

@@ -4,6 +4,7 @@
 
 /// v2 access control: per-token registry with scopes and spaces.
 pub mod access;
+pub mod access_live;
 /// v2 P0.6 Cloudflare Access JWT verification.
 pub mod cf_access;
 /// v2 P0.4 page write policy: page Inbox + audit log.

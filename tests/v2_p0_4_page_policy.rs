@@ -388,24 +388,18 @@ async fn approver_needs_the_space() {
 
 #[tokio::test]
 async fn space_policy_is_configurable() {
-    use llm_wiki::access::{PageWrite, SpaceDef, SpaceMap};
-    let mut h = harness();
-    let map = SpaceMap::new(
-        "personal",
-        vec![
-            SpaceDef {
-                name: "personal".to_owned(),
-                wiki: None,
-                page_write: Some(PageWrite::Inbox),
-            },
-            SpaceDef {
-                name: "company".to_owned(),
-                wiki: None,
-                page_write: Some(PageWrite::Auto),
-            },
-        ],
-    );
-    h.server = h.server.clone().with_space_map(map);
+    use llm_wiki::access::PageWrite;
+    use llm_wiki::access_live::set_space_policy;
+    let h = harness();
+    // The registry's [[spaces]] page_write is the source of truth (P1.7:
+    // the /mcp middleware hands each request the registry's current map).
+    let registry = h.auth.registry.clone().unwrap();
+    registry
+        .update(|f| {
+            set_space_policy(f, "personal", PageWrite::Inbox)?;
+            set_space_policy(f, "company", PageWrite::Auto)
+        })
+        .unwrap();
     let r = h
         .call(
             CODEX,
