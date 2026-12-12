@@ -14,14 +14,19 @@ use llm_wiki::ops;
 use llm_wiki::search;
 
 fn global_config_path(cli_override: Option<&Path>) -> PathBuf {
-    if let Some(p) = cli_override {
-        return p.to_path_buf();
-    }
-    if let Ok(p) = std::env::var("LLM_WIKI_CONFIG") {
-        return PathBuf::from(p);
-    }
-    let home = config::home_dir();
-    PathBuf::from(home).join(".llm-wiki").join("config.toml")
+    let path = if let Some(p) = cli_override {
+        p.to_path_buf()
+    } else if let Ok(p) = std::env::var("LLM_WIKI_CONFIG") {
+        PathBuf::from(p)
+    } else {
+        let home = config::home_dir();
+        PathBuf::from(home).join(".llm-wiki").join("config.toml")
+    };
+    // The state dir is the config's directory, and the semantic store
+    // checks its root against an absolute parent, so a relative
+    // `--config state/config.toml` made every `recovery` command fail with
+    // "root must be a direct child of allowed parent". Make it absolute.
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 fn selected_wiki_paths(
@@ -1264,6 +1269,47 @@ fn main() -> Result<()> {
                     &semantic_root,
                     llm_wiki::semantic::SemanticConfig::enabled_for(&state_dir),
                 )?;
+                // v2 P2.4: with no --from/--to, walk every version up to this
+                // binary's (a v3 store goes 3→4→5→6 in one command).
+                if !rollback && from.is_none() && to.is_none() {
+                    drop(store);
+                    let hops = llm_wiki::recovery::upgrade_chain(
+                        &semantic_root,
+                        llm_wiki::semantic::SemanticConfig::enabled_for(&state_dir),
+                        llm_wiki::semantic::CURRENT_DISK_SCHEMA_VERSION,
+                        dry_run,
+                    )?;
+                    if is_json(&format) {
+                        println!("{}", serde_json::to_string_pretty(&hops)?);
+                    } else if hops.is_empty() {
+                        println!(
+                            "Store is already at v{}; nothing to do",
+                            llm_wiki::semantic::CURRENT_DISK_SCHEMA_VERSION
+                        );
+                    } else {
+                        for hop in &hops {
+                            println!(
+                                "{} v{} → v{} (reversible: {})",
+                                if hop.applied { "Applied" } else { "Plan" },
+                                hop.from_version,
+                                hop.to_version,
+                                hop.plan.is_reversible()
+                            );
+                            for (i, step) in hop.plan.steps.iter().enumerate() {
+                                println!("  step {i}: {}", step.description);
+                            }
+                        }
+                        if dry_run {
+                            println!("--dry-run: leaving store untouched");
+                        } else {
+                            println!(
+                                "Each hop can be rolled back on its own: \
+                                 recovery upgrade --rollback --to <version>"
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
                 let (from_version, to_version, plan) = if rollback {
                     // Rollback: the store is at `to` (default: its current
                     // version) and goes back to `from` (default: to - 1).

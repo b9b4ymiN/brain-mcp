@@ -168,3 +168,71 @@ mod tests {
         assert!(r.passed());
     }
 }
+
+// ── Upgrade chain (v2 P2.4) ──────────────────────────────────────────────────
+
+/// One applied (or planned) single-version step of [`upgrade_chain`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpgradeHop {
+    /// Schema version before this hop.
+    pub from_version: u8,
+    /// Schema version after this hop.
+    pub to_version: u8,
+    /// The plan for this hop.
+    pub plan: SchemaUpgradePlan,
+    /// True when the hop was executed.
+    pub applied: bool,
+}
+
+/// Upgrade the semantic store at `root` one schema version at a time until
+/// it reaches `target` (normally `CURRENT_DISK_SCHEMA_VERSION`). Each hop
+/// reopens the store so it reads the marker the previous hop wrote, which is
+/// what `recovery upgrade` would need to be run once per version for
+/// otherwise (a v3 store needs 3→4, 4→5, 5→6).
+///
+/// With `dry_run`, nothing is changed and every hop's plan is listed.
+/// Stops at the first error: hops already applied
+/// stay applied, and each one can be rolled back on its own.
+pub fn upgrade_chain(
+    root: &std::path::Path,
+    config: crate::semantic::SemanticConfig,
+    target: u8,
+    dry_run: bool,
+) -> anyhow::Result<Vec<UpgradeHop>> {
+    let mut hops = Vec::new();
+    loop {
+        let store = crate::semantic::SemanticStore::open_for_upgrade(root, config.clone())?;
+        let current = store.schema_version();
+        if current >= target {
+            break;
+        }
+        let next = current + 1;
+        let plan = store.plan_schema_upgrade(current, next)?;
+        if dry_run {
+            hops.push(UpgradeHop {
+                from_version: current,
+                to_version: next,
+                plan,
+                applied: false,
+            });
+            for v in next..target {
+                hops.push(UpgradeHop {
+                    from_version: v,
+                    to_version: v + 1,
+                    plan: crate::semantic::SemanticStore::schema_plan_for(v, v + 1)?,
+                    applied: false,
+                });
+            }
+            break;
+        }
+        store.execute_schema_upgrade(&plan)?;
+        drop(store);
+        hops.push(UpgradeHop {
+            from_version: current,
+            to_version: next,
+            plan,
+            applied: true,
+        });
+    }
+    Ok(hops)
+}

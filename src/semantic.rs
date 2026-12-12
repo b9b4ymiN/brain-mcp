@@ -2392,7 +2392,9 @@ impl SemanticStore {
         Self::schema_plan_for(from, to)
     }
 
-    fn schema_plan_for(from: u8, to: u8) -> Result<crate::recovery::SchemaUpgradePlan> {
+    /// The plan for one `from → to` hop, without checking the live marker
+    /// (used to list later hops in a dry run of an upgrade chain).
+    pub fn schema_plan_for(from: u8, to: u8) -> Result<crate::recovery::SchemaUpgradePlan> {
         Ok(crate::recovery::SchemaUpgradePlan {
             steps: match (from, to) {
                 (2, 3) => vec![crate::recovery::UpgradeStep {

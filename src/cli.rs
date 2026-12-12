@@ -361,7 +361,9 @@ pub enum RecoveryAction {
     /// Plan, execute, or roll back a schema upgrade of the semantic store
     /// (Task F3.3). Supported paths: 2→3, 3→4, 4→5, 5→6 (v2 spaces).
     ///
-    /// Default behaviour: plan + execute the upgrade in one shot. Use
+    /// Default behaviour: plan + execute the upgrade in one shot. With no
+    /// `--from`/`--to`, it upgrades one version at a time up to this
+    /// binary's version (v2 P2.4: a v3 store goes 3→4→5→6). Use
     /// `--dry-run` to print the plan without touching disk; use `--rollback`
     /// to reverse an applied upgrade (store at `--to`, default its current
     /// version; goes back to `--from`, default one version lower).

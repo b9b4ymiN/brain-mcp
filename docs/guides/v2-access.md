@@ -118,6 +118,11 @@ before starting the new binary:
    (defaults: from the current version back one step), or put the backup
    directory back in place.
 
+A store older than v5 (for example still at v3, before Task 22) goes up
+every version in the same `recovery upgrade` run; see
+[v2-upgrade-runbook.md](v2-upgrade-runbook.md), which also explains why a
+rehearsal copy must sit at the store's own path.
+
 Tested on a scratch v5 store made by the old binary: upgrade, rollback and
 upgrade again kept every row (events, claims, proposals, search index).
 `--rollback` failed from the CLI before this series (it always planned
