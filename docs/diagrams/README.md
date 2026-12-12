@@ -15,6 +15,7 @@ in [`../assets/diagrams/`](../assets/diagrams/) with
 | `05-session-hook.mmd` | What happens when a Claude Code session ends? |
 | `06-consolidation.mmd` | What does the weekly consolidation report do? |
 | `07-procedure-lifecycle.mmd` | How does a procedure become verified? |
+| `08-what-is-kept-where.mmd` | What is kept where, and why? (block diagram) |
 
 To change a diagram, edit its `.mmd` file and render again:
 

@@ -72,6 +72,57 @@ one shared memory: pages, facts with time, and a search index that reads Thai.
   <img alt="Block diagram in four layers. 1: your AI agents (Claude Code, Codex, Claude Desktop, claude.ai, n8n). 2: a gate where every agent has its own token, which decides its tools and spaces. 3: three actions: read (search pages and facts, Thai works), propose (suggest a fact or a page; most wait for approval), and approve (you in the Console or another trusted token). 4: the shared memory: pages in Markdown and Git, facts in SQLite with time, and a Thai-aware search index. Proposals go to approve, approved changes go to memory, and reads come from memory." src="docs/assets/diagrams/00-at-a-glance-light.svg" width="560">
 </picture>
 
+### What is kept where, and why
+
+brain-mcp keeps three kinds of data, each in the format that suits it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/diagrams/08-what-is-kept-where-dark.svg">
+  <img alt="Three columns. Pages: Markdown files in Git. They keep notes, research, runbooks, profile and procedure pages, because you can read and edit them and Git shows every change and who made it. If lost, restore the wiki folder from a Git remote; recovery backup does not cover it. Facts: an SQLite ledger. It keeps short subject, predicate, value facts with their history, because facts change: it keeps every version and answers what was true on a date. If lost, restore an encrypted recovery backup. Search index: Tantivy, one per wiki. It keeps word lists that point to pages, with Thai cut into 2-character pieces, for fast ranked search. It is only a copy of the pages, so if lost it is rebuilt when the server starts or with index rebuild." src="docs/assets/diagrams/08-what-is-kept-where-light.svg" width="640">
+</picture>
+
+| | Pages | Facts | Search index |
+|---|---|---|---|
+| **Example** | `wiki/procedural/deploy-vm.md`, a runbook you read top to bottom | `CATL` · `revenue` · `CNY 424B`, true from a given date | the words of every page, ranked with BM25 |
+| **On disk** | `data/wikis/<wiki>/` (a Git repo) | `data/semantic-store/`: `semantic.sqlite3` and encrypted `objects/` | `data/indexes/<wiki>/search-index/` |
+| **Written by** | `brain_propose` (auto or after approval), you in any editor | `brain_capture`, `brain_propose`, `brain_extract`, then approval | the server, after each page write; `serve --watch` also picks up edits you make outside |
+| **Source of truth?** | yes | yes | no, a copy |
+| **Back up with** | `git push` to a remote, or a copy of the folder | `llm-wiki recovery backup`, then copy the backup and `data/semantic-store/backup.key` off the host, kept apart | nothing; rebuilt at server start or with `llm-wiki index rebuild` |
+
+Two small files sit next to them in `data/`: `v2-pages.sqlite3` holds page
+proposals that wait for approval, the page-write audit, procedure runs,
+per-token activity and the space of each capture; `access.toml` holds
+tokens (as SHA-256 hashes) and their scopes. Neither is in `recovery
+backup`, so copy them with the rest of `data/`.
+
+For which tool writes where, see
+[data-flow-wiki-vs-claims.md](docs/guides/data-flow-wiki-vs-claims.md).
+
+Facts are stored as an append-only, hash-chained event ledger. Nothing is
+overwritten: a new value supersedes the old one, so `as_of` can still answer
+what was true before. Each stored object is encrypted with its own key. A hard
+purge (Console API) destroys that key and the encrypted object, and deletes
+the backups this store made that could still decrypt it; copies you made
+elsewhere are yours to delete. A purge does not yet remove the plain-text copy
+of the value kept for fact search, so it is not a full erase today. The keys
+sit in the same SQLite file, so this encryption is for erasing, not for
+secrecy: anyone who copies all of `data/` can read the facts. Protect the disk
+itself (for example, VM disk encryption).
+
+<details>
+<summary><b>Why not one database? The options we weighed</b></summary>
+<br>
+
+| Option | What it would add | What it would cost | Decision |
+|---|---|---|---|
+| Everything in Postgres | many writers at once, SQL over everything | a database server to run; pages stop being files you can open, diff and edit | No. One owner and one server process per `data/` folder do not need it. |
+| Facts as Markdown pages too | one store instead of two | no per-fact history or `as_of`; Git keeps every old version, so one fact cannot be erased without rewriting history | No |
+| A vector database (embeddings) | matches by meaning, such as "car" for "automobile" | an embedding model to run or pay for, more storage, results that are harder to explain | Not yet. Our 50-query Thai set tests word splitting, not meaning, so it cannot show what vectors add. Decide with a meaning-based set built from real data ([experiment notes](docs/v2/p1-8-vector-experiment.md)). |
+| SQLite FTS5 for pages too (facts already use FTS5 with a trigram tokenizer) | one search engine instead of two | lose Tantivy's BM25 ranking and the Thai tokenizer that is built and tested | Keep both for now; worth looking at again if two engines cost too much to maintain. |
+| A graph database | stored links between pages | another service | No. Links are read from the pages and cached in `data/snapshots/`. |
+
+</details>
+
 The diagrams below zoom in on each part.
 
 **What talks to what?** Agents and your browser reach one container through
