@@ -28,6 +28,9 @@ const themes = {
 };
 const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif';
 
+// Render every diagram first and write only when all of them succeed, so a
+// syntax error never leaves some SVGs updated and others stale.
+const outputs = [];
 for (const file of readdirSync(here).filter((f) => f.endsWith('.mmd')).sort()) {
   const name = basename(file, '.mmd');
   const text = readFileSync(join(here, file), 'utf8');
@@ -45,7 +48,10 @@ for (const file of readdirSync(here).filter((f) => f.endsWith('.mmd')).sort()) {
     const themed = svg
       .replace('<svg ', `<svg data-theme="${theme}" `)
       .replace('style="', `style="${style};background:${vars['--pele-bg']};`);
-    writeFileSync(join(out, `${name}-${theme}.svg`), themed + '\n');
-    console.log(`${name}-${theme}.svg ${Math.round(width)}x${Math.round(height)}`);
+    outputs.push({ file: `${name}-${theme}.svg`, svg: themed, width, height });
   }
+}
+for (const { file, svg, width, height } of outputs) {
+  writeFileSync(join(out, file), svg + '\n');
+  console.log(`${file} ${Math.round(width)}x${Math.round(height)}`);
 }

@@ -7,6 +7,7 @@ in [`../assets/diagrams/`](../assets/diagrams/) with
 
 | Source | Question |
 |---|---|
+| `00-at-a-glance.mmd` | What is brain-mcp, in one picture? (block diagram) |
 | `01-system-overview.mmd` | What talks to what? |
 | `02-read-brain-recall.mmd` | How does an agent read? |
 | `03-write-propose-confirm.mmd` | How does a write become knowledge? |
@@ -24,5 +25,7 @@ node render.mjs
 ```
 
 `render.mjs` uses GitHub's light and dark colors and a 960 px maximum
-width, so wide left-to-right flows turn top-to-bottom. Commit the `.mmd`
+width, so wide left-to-right flows turn top-to-bottom. Block diagrams
+(`block-beta`) do not accept `accTitle`/`accDescr`, so give them a full
+`alt` text in the README instead. Commit the `.mmd`
 file and both SVGs together.

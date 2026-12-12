@@ -61,6 +61,19 @@ read freely and write proposals. You decide what becomes knowledge.
 
 ## 🔍 How it works
 
+**brain-mcp in one picture.** Your agents connect through one gate. Each
+agent has its own token, and the token decides what it may do. Reading is
+free inside the agent's spaces. Writing is a proposal, and most proposals
+wait until you, or another token you trust, approve them. Everything lands in
+one shared memory: pages, facts with time, and a search index that reads Thai.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/diagrams/00-at-a-glance-dark.svg">
+  <img alt="Block diagram in four layers. 1: your AI agents (Claude Code, Codex, Claude Desktop, claude.ai, n8n). 2: a gate where every agent has its own token, which decides its tools and spaces. 3: three actions: read (search pages and facts, Thai works), propose (suggest a fact or a page; most wait for approval), and approve (you in the Console or another trusted token). 4: the shared memory: pages in Markdown and Git, facts in SQLite with time, and a Thai-aware search index. Proposals go to approve, approved changes go to memory, and reads come from memory." src="docs/assets/diagrams/00-at-a-glance-light.svg" width="560">
+</picture>
+
+The diagrams below zoom in on each part.
+
 **What talks to what?** Agents and your browser reach one container through
 Cloudflare. Each request is matched to a token, and the token decides the tools
 and spaces it gets.
