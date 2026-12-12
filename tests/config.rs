@@ -43,7 +43,7 @@ fn load_global_returns_defaults_when_missing() {
     assert_eq!(config.defaults.search_top_k, 10);
     assert_eq!(config.defaults.output_format, "text");
     assert_eq!(config.index.memory_budget_mb, 50);
-    assert_eq!(config.index.tokenizer, "en_stem");
+    assert_eq!(config.index.tokenizer, "en_stem_th");
 }
 
 #[test]
@@ -380,7 +380,7 @@ fn index_config_defaults() {
     assert!(!cfg.auto_rebuild);
     assert!(cfg.auto_recovery);
     assert_eq!(cfg.memory_budget_mb, 50);
-    assert_eq!(cfg.tokenizer, "en_stem");
+    assert_eq!(cfg.tokenizer, "en_stem_th");
 }
 
 #[test]

@@ -283,8 +283,18 @@ fn mount_space(entry: &WikiEntry, state_dir: &Path, config: &GlobalConfig) -> Re
     let status = index_manager.status(&repo_root);
     let needs_first_build = status.as_ref().map(|s| s.built.is_none()).unwrap_or(true);
 
-    if needs_first_build {
-        tracing::info!(wiki = %entry.name, "building index for the first time");
+    let tokenizer_changed = index_manager.tokenizer_changed(&config.index.tokenizer);
+
+    if needs_first_build || tokenizer_changed {
+        if tokenizer_changed {
+            tracing::info!(
+                wiki = %entry.name,
+                tokenizer = %config.index.tokenizer,
+                "index tokenizer changed, rebuilding",
+            );
+        } else {
+            tracing::info!(wiki = %entry.name, "building index for the first time");
+        }
         if let Err(e) = index_manager.rebuild(&wiki_root, &repo_root, &index_schema, &type_registry)
         {
             tracing::warn!(wiki = %entry.name, error = %e, "initial index build failed");

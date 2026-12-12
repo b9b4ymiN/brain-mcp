@@ -102,6 +102,7 @@ pub mod subject_validator;
 /// Trust + operations views contract (Task 5.3) — trust flags, retrieval
 /// trace, provenance answers, job/backup summaries, destructive-action
 /// warnings. §5.3 + §10.
+pub mod thai_tokenizer;
 pub mod trust;
 /// Per-wiki type registry — schema compilation and validation.
 pub mod type_registry;

@@ -69,11 +69,23 @@ pub fn registry_toml() -> String {
 /// Two wikis registered under the space names (`personal` default,
 /// `company`) plus a semantic store, wrapped like `serve()` does.
 pub fn harness() -> Harness {
+    harness_with_tokenizer(None)
+}
+
+/// Like [`harness`], with `index.tokenizer` overridden in the global config
+/// before the engine is built (e.g. `Some("en_stem")` for the pre-P1.2
+/// baseline).
+pub fn harness_with_tokenizer(tokenizer: Option<&str>) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("state").join("config.toml");
     for (name, default) in [("personal", true), ("company", false)] {
         let repo = dir.path().join(name);
         llm_wiki::spaces::create(&repo, name, None, false, default, &config_path, None).unwrap();
+    }
+    if let Some(tok) = tokenizer {
+        let mut cfg = llm_wiki::config::load_global(&config_path).unwrap();
+        cfg.index.tokenizer = tok.to_owned();
+        llm_wiki::config::save_global(&cfg, &config_path).unwrap();
     }
     let engine = Arc::new(WikiEngine::build(&config_path).unwrap());
     let semantic_root = dir.path().join("semantic-store");

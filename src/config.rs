@@ -88,7 +88,7 @@ pub struct IndexConfig {
     /// Tantivy index writer memory budget in megabytes (default: 50).
     #[serde(default = "default_memory_budget_mb")]
     pub memory_budget_mb: u32,
-    /// Tantivy tokenizer name (default: `"en_stem"`).
+    /// Tantivy tokenizer name (default: `"en_stem_th"`, Thai bigrams + en_stem; `"en_stem"` is the old English-only analyzer).
     #[serde(default = "default_tokenizer")]
     pub tokenizer: String,
 }
@@ -99,7 +99,7 @@ impl Default for IndexConfig {
             auto_rebuild: false,
             auto_recovery: true,
             memory_budget_mb: 50,
-            tokenizer: "en_stem".into(),
+            tokenizer: crate::thai_tokenizer::NAME.into(),
         }
     }
 }
@@ -1160,7 +1160,7 @@ fn default_memory_budget_mb() -> u32 {
     50
 }
 fn default_tokenizer() -> String {
-    "en_stem".into()
+    crate::thai_tokenizer::NAME.into()
 }
 fn default_graph_format() -> String {
     "mermaid".into()
