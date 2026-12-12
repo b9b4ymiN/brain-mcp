@@ -128,13 +128,39 @@ fn create_inits_git_for_a_wiki_listed_in_config_before_it_exists() {
         ),
     )
     .unwrap();
-    std::fs::create_dir_all(&wiki_path).unwrap();
+    assert!(!wiki_path.exists(), "the wiki folder does not exist yet");
 
     let report = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
 
     assert!(wiki_path.join(".git").exists(), "git repo created");
+    assert!(report.created, "folder reported as created");
     assert!(report.committed, "initial commit made");
     assert!(!report.registered, "already in the config");
+
+    // A second run finds the repo and makes no new commit.
+    let again = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+    assert!(!again.created && !again.committed && !again.registered);
+}
+
+#[test]
+fn create_set_default_applies_to_a_wiki_already_in_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("work");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"other\"\n\n[[wikis]]\nname = \"work\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    spaces::create(&wiki_path, "work", None, false, true, &cfg, None).unwrap();
+
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("default_wiki = \"work\""), "{text}");
 }
 
 #[test]

@@ -85,17 +85,19 @@ pub fn create(
             // A wiki listed in the config before it existed on disk (the
             // shipped examples/config.docker.toml does this) has no Git
             // repo yet, and every page write needs one.
-            let mut committed = false;
             if !path.join(".git").exists() {
                 git::init_repo(&path)?;
                 if let Ok(hash) = git::commit(&path, &format!("create: {name}")) {
                     committed = !hash.is_empty();
                 }
             }
+            if set_default {
+                set_default_wiki(name, config_path)?;
+            }
             return Ok(CreateReport {
                 path: path.to_string_lossy().into(),
                 name: name.into(),
-                created: false,
+                created,
                 registered: false,
                 committed,
             });
