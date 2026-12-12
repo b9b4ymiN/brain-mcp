@@ -96,9 +96,36 @@ fn persist(path: &Path, file: &AccessFile) -> Result<(), String> {
     let body = toml::to_string_pretty(file).map_err(|e| format!("cannot render registry: {e}"))?;
     let header = "# brain-mcp token registry. Edited by the Console (v2 P1.7);\n\
                   # the previous version is kept next to this file as .bak.\n\n";
+    // Write through a symlink to the real file (a rename would replace the
+    // link with a plain file).
+    let real = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(_) if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) => {
+            return Err(format!(
+                "{} is a symlink to a file that does not exist; fix the link first",
+                path.display()
+            ));
+        }
+        Err(_) => path.to_path_buf(),
+    };
+    let path = real.as_path();
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, format!("{header}{body}"))
-        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        f.write_all(format!("{header}{body}").as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -106,7 +133,28 @@ fn persist(path: &Path, file: &AccessFile) -> Result<(), String> {
     }
     if path.exists() {
         let bak = path.with_extension("toml.bak");
-        std::fs::copy(path, &bak).map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
+        // Created 0600 before any byte is written (fs::copy would copy the
+        // source's mode first).
+        let mut src = std::fs::File::open(path)
+            .map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut dst = opts
+            .open(&bak)
+            .map_err(|e| format!("cannot write {}: {e}", bak.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // An existing .bak keeps its old mode on open; tighten it.
+            let _ = dst.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        std::io::copy(&mut src, &mut dst)
+            .map_err(|e| format!("cannot back up {}: {e}", path.display()))?;
     }
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace {}: {e}", path.display()))
 }
@@ -176,13 +224,17 @@ pub fn remove_space(file: &mut AccessFile, name: &str) -> Result<Vec<String>, St
             if t.default_space.as_deref() == Some(name) {
                 t.default_space = None;
             }
-            if t.spaces.is_empty() {
-                t.spaces.push(default.clone());
-                t.disabled = true;
-            }
-            touched.push(t.name.clone());
+            touched.push(if t.spaces.is_empty() {
+                format!("{} (deleted: it had no other space)", t.name)
+            } else {
+                t.name.clone()
+            });
         }
     }
+    // A token whose only space was removed is deleted, not moved to the
+    // default space: re-enabling it later must never grant a space it
+    // never had.
+    file.tokens.retain(|t| !t.spaces.is_empty());
     Ok(touched)
 }
 
@@ -344,6 +396,34 @@ mod tests {
         assert_eq!(AccessRegistry::load(&path).unwrap().resolve_bearer(&tok).unwrap().name, "n8n");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn file_and_backup_are_owner_only_and_symlink_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-access.toml");
+        let link = dir.path().join("access.toml");
+        std::fs::write(&real, "# old\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let live = LiveRegistry::new(base(), Some(link.clone()));
+        live.update(|f| create_token(f, "n8n", vec![Scope::Read], vec!["personal".into()], None))
+            .unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&real), 0o600);
+        assert_eq!(mode(&real.with_extension("toml.bak")), 0o600);
+        assert_eq!(std::fs::read_to_string(real.with_extension("toml.bak")).unwrap(), "# old\n");
+
+        // A dangling link is refused instead of being replaced by a file.
+        std::fs::remove_file(&real).unwrap();
+        let err = live
+            .update(|f| create_token(f, "zcrew", vec![Scope::Read], vec!["personal".into()], None))
+            .unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    }
+
     #[test]
     fn invalid_change_leaves_everything_unchanged() {
         let live = LiveRegistry::from(base());
@@ -371,12 +451,9 @@ mod tests {
     fn removing_a_space_strips_it_from_tokens() {
         let live = LiveRegistry::from(base());
         let touched = live.update(|f| remove_space(f, "company")).unwrap();
-        assert_eq!(touched, vec!["codex".to_owned()]);
-        // codex had only company: falls back to the default space, disabled
-        let cur = live.current();
-        let e = cur.entries().next().unwrap();
-        assert!(e.disabled);
-        assert_eq!(e.spaces, vec!["personal".to_owned()]);
+        assert_eq!(touched, vec!["codex (deleted: it had no other space)".to_owned()]);
+        // codex had only company: it is deleted, never moved to personal
+        assert_eq!(live.current().entries().count(), 0);
         assert!(live.update(|f| remove_space(f, "personal")).is_err());
     }
 }

@@ -321,13 +321,35 @@ impl SpaceMap {
                 return wikis.iter().any(|w| w == wiki).then(|| wiki.clone());
             }
         }
-        if wikis.iter().any(|w| w == space) {
+        // A space with no `wiki` key uses the wiki of its own name, unless
+        // that wiki already belongs to another space (named by another
+        // space's `wiki`, or the default space's wiki). Otherwise a space
+        // added later with that name would read and write the other
+        // space's pages.
+        if wikis.iter().any(|w| w == space) && !self.wiki_taken_by_other(space, space, wikis, default_wiki)
+        {
             return Some(space.to_owned());
         }
         if space == self.default_space && wikis.iter().any(|w| w == default_wiki) {
             return Some(default_wiki.to_owned());
         }
         None
+    }
+
+    /// Whether `wiki` belongs to a space other than `me`.
+    fn wiki_taken_by_other(&self, wiki: &str, me: &str, wikis: &[String], default_wiki: &str) -> bool {
+        if self
+            .defs
+            .iter()
+            .any(|d| d.name != me && d.wiki.as_deref() == Some(wiki))
+        {
+            return true;
+        }
+        me != self.default_space
+            && self
+                .wiki_for_space(&self.default_space, wikis, default_wiki)
+                .as_deref()
+                == Some(wiki)
     }
 
     /// The space a wiki's pages belong to (inverse of `wiki_for_space`).
@@ -1004,6 +1026,23 @@ mod tests {
         // default space `personal` lives in the default wiki `main`.
         assert_eq!(map.space_for_wiki("main", &wikis, "main"), "personal");
         assert_eq!(map.space_for_wiki("misc", &wikis, "main"), "misc");
+    }
+
+    // A space added later must not take over a wiki that already belongs to
+    // another space (explicit `wiki` key, or the default space's wiki).
+    #[test]
+    fn new_space_cannot_take_another_spaces_wiki() {
+        let reg = AccessRegistry::from_toml(
+            "default_space=\"personal\"\n[[spaces]]\nname=\"company\"\nwiki=\"notes\"\n\
+             [[spaces]]\nname=\"notes\"\n[[spaces]]\nname=\"main\"\n",
+        )
+        .unwrap();
+        let map = reg.space_map();
+        let wikis: Vec<String> = ["main", "notes"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(map.wiki_for_space("company", &wikis, "main").as_deref(), Some("notes"));
+        assert_eq!(map.wiki_for_space("notes", &wikis, "main"), None);
+        assert_eq!(map.wiki_for_space("personal", &wikis, "main").as_deref(), Some("main"));
+        assert_eq!(map.wiki_for_space("main", &wikis, "main"), None);
     }
 
     #[test]

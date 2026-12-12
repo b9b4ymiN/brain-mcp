@@ -1012,9 +1012,8 @@ pub fn handle_brain_search(server: &McpServer, args: &Map<String, Value>) -> Too
     let domain = arg_str(args, "domain");
     let top_k = arg_usize(args, "top_k").unwrap_or(10);
 
-    // Delegate to FTS5-backed search. The query is passed through verbatim —
-    // FTS5 (trigram tokenizer) handles its own tokenization, so lowercasing
-    // here would break phrase queries and is unnecessary.
+    // Delegate to FTS5-backed search. `search_claims` turns the query into
+    // literal terms itself (see `claim_query_plan`), so it is passed as is.
     // v2 P0.3: never return claims from spaces the caller does not hold.
     let spaces: Option<Vec<String>> = match (server.claim_read_filter(), arg_str(args, "space")) {
         (None, None) => None,
@@ -1317,15 +1316,26 @@ pub fn handle_brain_extract(server: &McpServer, args: &Map<String, Value>) -> To
 
     let ctx = server.brain_context(store)?;
     // v2 P2.3: the chunk's space decides whether it may leave the server.
-    // Checked before anything is read or sent. A chunk captured before
-    // P2.3 has no recorded space and counts as the default space.
-    let capture_space = match &server.page_inbox {
+    // Checked before anything is read or sent. Without a recorded space we
+    // cannot tell where the text came from (a chunk captured before P2.3,
+    // or an operation that was not a `brain_ingest_source` chunk), so only
+    // an admin may send it, as the default space.
+    let recorded = match &server.page_inbox {
         Some(inbox) => inbox
             .capture_space(&ctx.client_id().to_string(), &capture_operation_id)
             .map_err(|e| format!("{e}"))?,
         None => None,
-    }
-    .unwrap_or_else(|| server.space_map().default_space().to_owned());
+    };
+    let capture_space = match recorded {
+        Some(space) => space,
+        None if server.access().is_admin() => server.space_map().default_space().to_owned(),
+        None => {
+            return Err(format!(
+                "no space is recorded for '{capture_operation_id}': only chunks stored with \
+                 brain_ingest_source can be extracted (an admin token can extract older chunks)"
+            ));
+        }
+    };
     server.require_space(&capture_space)?;
     server.space_map().require_outbound(&capture_space)?;
     let rendition_bytes = store

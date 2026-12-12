@@ -367,21 +367,24 @@ impl PageInbox {
     ) -> Result<bool> {
         let _guard = self.lock.lock();
         let now = Utc::now();
-        let n = self.conn()?.execute(
-            "INSERT OR IGNORE INTO procedure_runs(at,day,actor,space,wiki,uri,outcome,note)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                now.to_rfc3339(),
-                now.format("%Y-%m-%d").to_string(),
-                actor,
-                space,
-                wiki,
-                uri,
-                outcome,
-                note
-            ],
+        let day = now.format("%Y-%m-%d").to_string();
+        let conn = self.conn()?;
+        let seen: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM procedure_runs WHERE uri=?1 AND actor=?2 AND day=?3 AND outcome=?4",
+            params![uri, actor, day, outcome],
+            |r| r.get(0),
         )?;
-        Ok(n == 1)
+        // One row per (page, token, day, outcome), so a token counts at most
+        // once a day towards promotion. A repeat moves the row's time
+        // forward: pass 09:00, fail 10:00, pass 11:00 must read as "passed
+        // after the latest failure", and fail-pass-fail as "failed last".
+        conn.execute(
+            "INSERT INTO procedure_runs(at,day,actor,space,wiki,uri,outcome,note)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(uri, actor, day, outcome) DO UPDATE SET at=excluded.at, note=excluded.note",
+            params![now.to_rfc3339(), day, actor, space, wiki, uri, outcome, note],
+        )?;
+        Ok(seen == 0)
     }
 
     /// Run counts for one procedure page.
@@ -457,6 +460,20 @@ impl PageInbox {
         // tool names come from the client; keep them short
         let tool: String = tool.chars().take(64).collect();
         let _guard = self.lock.lock();
+        // Delete rows past the keep window once a day, on write, so the
+        // table stays bounded even if nobody opens the Console view.
+        static PRUNED_DAY: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+        {
+            let mut pruned = PRUNED_DAY.lock();
+            if *pruned != day {
+                let keep_from = (now.date_naive() - chrono::Duration::days(TOKEN_ACTIVITY_KEEP_DAYS))
+                    .format("%Y-%m-%d")
+                    .to_string();
+                self.conn()?
+                    .execute("DELETE FROM token_activity WHERE day < ?1", [&keep_from])?;
+                *pruned = day.clone();
+            }
+        }
         self.conn()?.execute(
             "INSERT INTO token_activity(token,day,tool,ok,error,denied,last_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -966,6 +983,23 @@ mod tests {
             Some("profile")
         );
         assert_eq!(page_type("no frontmatter"), None);
+    }
+
+    // The same token on the same day: the latest run decides, so a failure
+    // after a pass is not hidden by an earlier failure that day.
+    #[test]
+    fn procedure_runs_latest_outcome_of_a_day_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = PageInbox::open_in(dir.path()).unwrap();
+        let u = "wiki://personal/procedures/deploy";
+        let run = |o: &str| inbox.record_procedure_run("t", "personal", "personal", u, o, None).unwrap();
+        assert!(run("fail"));
+        assert!(run("pass"));
+        assert!(!run("fail"), "second fail of the day is not a new row");
+        assert_eq!(inbox.procedure_stats(u).unwrap().passes_since_last_fail, 0);
+        assert!(!run("pass"));
+        assert_eq!(inbox.procedure_stats(u).unwrap().passes_since_last_fail, 1);
+        assert_eq!(inbox.procedure_stats(u).unwrap().passes, 1, "one pass per token per day");
     }
 
     #[test]

@@ -199,12 +199,23 @@ pub fn upgrade_chain(
     target: u8,
     dry_run: bool,
 ) -> anyhow::Result<Vec<UpgradeHop>> {
-    let mut hops = Vec::new();
+    let mut hops: Vec<UpgradeHop> = Vec::new();
     loop {
         let store = crate::semantic::SemanticStore::open_for_upgrade(root, config.clone())?;
         let current = store.schema_version();
         if current >= target {
             break;
+        }
+        // A hop that reported success must have moved the store forward;
+        // otherwise stop instead of applying the same hop forever.
+        if let Some(last) = hops.last()
+            && current < last.to_version
+        {
+            anyhow::bail!(
+                "upgrade v{} → v{} reported success but the store still reads v{current}; stopping",
+                last.from_version,
+                last.to_version
+            );
         }
         let next = current + 1;
         let plan = store.plan_schema_upgrade(current, next)?;

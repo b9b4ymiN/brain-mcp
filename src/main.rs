@@ -215,6 +215,11 @@ fn main() -> Result<()> {
     let config_path = global_config_path(cli.config.as_deref());
 
     let _log_guard = init_logging(&cli.command, &config_path);
+    // Only the server may delete an index built with another tokenizer.
+    llm_wiki::engine::set_rebuild_on_tokenizer_change(matches!(
+        cli.command,
+        Commands::Serve { .. }
+    ));
 
     match cli.command {
         // ── Spaces ────────────────────────────────────────────────────
@@ -899,8 +904,27 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let http_port = http
-                .and_then(|opt| opt.and_then(|s| s.trim_start_matches(':').parse::<u16>().ok()));
+            // A value that is not a port (e.g. `127.0.0.1:2901`) used to be
+            // dropped silently and the server came up without HTTP. Refuse it.
+            let http_port = match http.as_ref().and_then(|opt| opt.as_deref()) {
+                Some(raw) => match raw.trim_start_matches(':').parse::<u16>() {
+                    Ok(port) => Some(port),
+                    Err(_) => anyhow::bail!(
+                        "--http expects a port like :2901 or 2901, got '{raw}' \
+                         (the bind address comes from [serve] http_bind_address)"
+                    ),
+                },
+                None => None,
+            };
+            // A bare `--http` means "HTTP on the configured port"; it used
+            // to leave HTTP off unless `[serve] http = true`.
+            let http_port = match (http.as_ref(), http_port) {
+                (Some(None), None) => Some(config::load_global(&config_path)?.serve.http_port),
+                (_, p) => p,
+            };
+            if http_port == Some(0) {
+                anyhow::bail!("--http needs a port from 1 to 65535");
+            }
 
             let web_config = if web {
                 println!("Web UI: http://{web_bind}:{web_port}/");

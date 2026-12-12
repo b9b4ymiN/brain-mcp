@@ -114,18 +114,44 @@ impl Default for RunOptions {
 }
 
 fn norm(s: &str) -> String {
+    // Letters and digits are kept, and so are Thai vowel and tone marks
+    // (Unicode marks are not "alphanumeric", so a plain alphanumeric filter
+    // turned "ป่า" and "ป้า" into the same key), '+' and '#' ("C++", "C#").
+    // Everything else separates words, so "ACME Corp." == "ACME Corp" and
+    // "foo-bar" == "foo bar". A '-' right before a digit at the start of a
+    // word is kept as a minus sign, so "-5" != "5".
     let mut out = String::with_capacity(s.len());
-    let mut last_us = false;
-    for c in s.trim().chars().flat_map(char::to_lowercase) {
-        if c.is_alphanumeric() {
+    let mut chars = s.trim().chars().flat_map(char::to_lowercase).peekable();
+    let mut pending_sep = false;
+    while let Some(c) = chars.next() {
+        let keep = c.is_alphanumeric()
+            || is_mark(c)
+            || c == '+'
+            || c == '#'
+            || (c == '-'
+                && (out.is_empty() || pending_sep || out.ends_with('_'))
+                && chars.peek().is_some_and(|n| n.is_ascii_digit()));
+        if keep {
+            if pending_sep && !out.is_empty() {
+                out.push('_');
+            }
+            pending_sep = false;
             out.push(c);
-            last_us = false;
-        } else if !last_us && !out.is_empty() {
-            out.push('_');
-            last_us = true;
+        } else {
+            pending_sep = true;
         }
     }
-    out.trim_end_matches('_').to_owned()
+    out
+}
+
+/// Thai (and other Indic) combining vowel and tone marks.
+fn is_mark(c: char) -> bool {
+    matches!(c as u32,
+        0x0300..=0x036F     // combining diacritics
+        | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E // Thai
+        | 0x0EB1 | 0x0EB4..=0x0EBC | 0x0EC8..=0x0ECD // Lao
+        | 0x0900..=0x0903 | 0x093A..=0x094F         // Devanagari (part)
+    )
 }
 
 fn as_ref(c: &ClaimView) -> ClaimRef {
@@ -200,16 +226,21 @@ pub fn rule_findings(groups: &BTreeMap<(String, String), Vec<&ClaimView>>) -> Ve
                 });
             }
             if by_value.len() > 1 {
-                // one representative per value; flag pairs whose valid
-                // times overlap
-                let reps: Vec<&ClaimView> = by_value.values().map(|v| v[0]).collect();
+                // every pair of claims with different values whose valid
+                // times overlap (not one representative per value: a value
+                // can have an old claim and a current one)
+                let buckets: Vec<&Vec<&ClaimView>> = by_value.values().collect();
                 let mut involved: Vec<&ClaimView> = Vec::new();
-                for (i, a) in reps.iter().enumerate() {
-                    for b in &reps[i + 1..] {
-                        if overlaps(a, b) {
-                            for c in [*a, *b] {
-                                if !involved.iter().any(|x| x.claim_id == c.claim_id) {
-                                    involved.push(c);
+                for (i, va) in buckets.iter().enumerate() {
+                    for vb in &buckets[i + 1..] {
+                        for a in va.iter() {
+                            for b in vb.iter() {
+                                if overlaps(a, b) {
+                                    for c in [*a, *b] {
+                                        if !involved.iter().any(|x| x.claim_id == c.claim_id) {
+                                            involved.push(c);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -475,11 +506,58 @@ pub fn to_markdown(r: &ConsolidationRunReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::semantic::{OriginClass, PrivacyLabel};
+
+    fn claim(value: &str, from: Option<&str>, to: Option<&str>) -> ClaimView {
+        let t = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        ClaimView {
+            claim_id: Uuid::now_v7(),
+            proposal_id: Uuid::now_v7(),
+            subject: "ACME".into(),
+            predicate: "ceo".into(),
+            value: Value::String(value.into()),
+            claim_kind: "fact".into(),
+            status: "confirmed".into(),
+            domain: "business".into(),
+            confidence_basis_points: 9000,
+            privacy_label: PrivacyLabel::LocalOnly,
+            valid_from: from.map(t),
+            valid_to: to.map(t),
+            confirmed_event_seq: 1,
+            provenance_kind: "user_assertion".into(),
+            origin: OriginClass::HumanAuthored,
+            entity_id: None,
+        }
+    }
+
+    // A value with an old claim and a current one, against another current
+    // value: the conflict is found whichever claim of the first value comes
+    // first.
+    #[test]
+    fn conflict_found_when_first_claim_of_a_value_is_old() {
+        let claims = vec![
+            claim("X", Some("2020-01-01T00:00:00Z"), Some("2021-01-01T00:00:00Z")),
+            claim("X", Some("2025-01-01T00:00:00Z"), None),
+            claim("Y", Some("2025-01-01T00:00:00Z"), None),
+        ];
+        let groups = group_by_subject(&claims, &HashMap::new(), "personal");
+        let found = rule_findings(&groups);
+        let conflict = found.iter().find(|f| f.kind == "conflict").expect("conflict");
+        assert_eq!(conflict.claims.len(), 2);
+        assert!(!conflict.claims.iter().any(|c| c.claim_id == claims[0].claim_id));
+    }
 
     #[test]
     fn norm_ignores_case_and_separators() {
         assert_eq!(norm("Target Price"), "target_price");
         assert_eq!(norm("target-price"), "target_price");
         assert_eq!(norm("ถือหุ้น"), "ถือหุ้น");
+        assert_ne!(norm("ป่า"), norm("ป้า"));
+        assert_ne!(norm("C++"), norm("C"));
+        assert_eq!(norm("  Target   Price "), "target_price");
+        assert_eq!(norm("ACME Corp."), norm("ACME Corp"));
+        assert_ne!(norm("x -5"), norm("x 5"));
+        assert_ne!(norm("C#"), norm("C"));
+        assert_eq!(norm("target_price"), "target_price");
     }
 }

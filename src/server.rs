@@ -665,6 +665,20 @@ pub async fn serve(
     // this needs to be configurable rather than a hardcoded constant.
     mcp_server = mcp_server.with_extraction_max_tokens(provider_cfg.extraction_max_tokens);
 
+    // v2: the stdio transport has no token, but the space rules (outbound,
+    // page_write, space → wiki) still come from the access file. HTTP
+    // replaces this per request with the live registry's map; stdio reads
+    // the file once at start, so a change made in the Console reaches
+    // stdio after a restart.
+    if let Some(path) = serve_cfg.resolve_mcp_access_file() {
+        // Fail closed like HTTP: with the file unreadable, stdio would fall
+        // back to the default rules (outbound allowed everywhere).
+        let registry = crate::access::AccessRegistry::load(&path).map_err(|e| {
+            anyhow::anyhow!("access file {} could not be loaded: {e}", path.display())
+        })?;
+        mcp_server = mcp_server.with_space_map(registry.space_map().clone());
+    }
+
     // Optional AI provider wiring for `brain_extract` / `brain_propose`
     // (Task D1, never previously wired into the `serve` entry point — the
     // two tools returned "AI provider not configured" on every deployment

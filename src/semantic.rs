@@ -2790,6 +2790,13 @@ impl SemanticStore {
             bytes.ok_or_else(|| SemanticError::MissingDependency(operation_id.to_owned()))?;
         let outcome: MutationOutcome =
             serde_json::from_slice(&bytes).map_err(serialization_error)?;
+        // Only a captured source is a "capture". Without this check an
+        // operation id of a claim proposal (same client) would decrypt the
+        // proposal, which may sit in a space whose content must not leave
+        // the server.
+        if outcome.event.event_type != "source_captured" {
+            return Err(SemanticError::MissingDependency(operation_id.to_owned()));
+        }
         decrypt_object(&connection, &self.root, &outcome.event.payload.object_id)
     }
 
@@ -4309,10 +4316,12 @@ impl SemanticStore {
     /// Full-text search over confirmed, active claims using the FTS5 index.
     /// Returns claims ranked by BM25 relevance to the query.
     ///
-    /// The query is run as a trigram phrase/substring query by default; FTS5
-    /// MATCH syntax also supports prefix (`rein*`), phrase (`"exact match"`),
-    /// and boolean (AND/OR) operators. Column weights (subject=10, predicate=5,
-    /// value_flat=1, domain=2) favor subject matches.
+    /// Every word must match (AND). The query is not passed through as FTS5
+    /// syntax: words of 3+ characters become quoted trigram phrases (so a
+    /// Thai word matches as a substring) and shorter ones a LIKE filter, so
+    /// FTS5 operators (`OR`, `NOT`, `NEAR`, `*`) are treated as plain text.
+    /// Column weights (subject=10, predicate=5, value_flat=1, domain=2) favor
+    /// subject matches.
     ///
     /// `value` is rehydrated from the confirmation event payload via the same
     /// path as `claims_current` (confirmed_event_seq → events.object_id →

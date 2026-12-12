@@ -16,7 +16,7 @@ approves it (Console Inbox, or `brain_confirm` from Claude Desktop).
 - caps each token at **5 summaries per UTC day** (env
   `BRAIN_SESSION_SUMMARY_DAILY_CAP` to change it); the 6th is refused with
   `daily cap reached`;
-- stores the summary as a proposal for `wiki://<space>/sessions/<time>-<id>`
+- stores the summary as a proposal for `wiki://<the space's wiki>/sessions/<time>-<id>` (the wiki that `[spaces]` maps the space to; by default the same name)
   with frontmatter `type: doc`, tag `session-summary`, `source_client` and
   `session_id`. It always goes to the Inbox, even in `personal`.
 - summaries over 16 KiB are refused.

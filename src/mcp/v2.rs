@@ -267,6 +267,29 @@ const GRAPH_WEIGHT: f64 = 0.5;
 /// Direct page hits whose backlinks are expanded.
 const GRAPH_SEEDS: usize = 3;
 
+/// The words of a query with tantivy's query syntax taken out, for a retry
+/// after a syntax error.
+fn plain_words(query: &str) -> String {
+    query
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                ':' | '+' | '-' | '!' | '(' | ')' | '{' | '}' | '[' | ']' | '^' | '"' | '~' | '*'
+                    | '?' | '\\' | '/' | '\''
+            ) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "AND" | "OR" | "NOT" | "IN"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Handle `brain_recall` — one read over pages and confirmed claims in the
 /// spaces the caller may read (v2 P1.4).
 ///
@@ -323,20 +346,38 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
             continue;
         };
         let engine = server.engine();
-        let result = crate::ops::search(
-            &engine,
-            &wiki,
-            &crate::ops::SearchParams {
-                query: &query,
-                type_filter: None,
-                no_excerpt: false,
-                top_k: Some(top_k),
-                include_sections: false,
-                cross_wiki: false,
-            },
-        );
-        let Ok(result) = result else {
-            continue;
+        let run = |q: &str| {
+            crate::ops::search(
+                &engine,
+                &wiki,
+                &crate::ops::SearchParams {
+                    query: q,
+                    type_filter: None,
+                    no_excerpt: false,
+                    top_k: Some(top_k),
+                    include_sections: false,
+                    cross_wiki: false,
+                },
+            )
+        };
+        // The page index uses tantivy's query syntax, which rejects input
+        // such as `owner:Best` or an unbalanced quote. Agents send plain
+        // text, so on a syntax error search the words alone instead of
+        // silently dropping every page.
+        let result = run(&query).or_else(|e| {
+            let plain = plain_words(&query);
+            if plain.is_empty() || plain == query {
+                Err(e)
+            } else {
+                run(&plain)
+            }
+        });
+        let result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(space = %space, error = %e, "brain_recall: page search failed");
+                continue;
+            }
         };
         for (rank, page) in result.results.iter().enumerate() {
             seeds.push((
@@ -563,6 +604,11 @@ pub fn handle_procedure_run(server: &McpServer, args: &Map<String, Value>) -> To
         return Err(format!("{uri} is not a procedure page (type: procedure)"));
     }
     let label = server.access().label();
+    // Recording the run, reading the counts, checking for a pending
+    // proposal and queueing one happen as one step, so two runs reported at
+    // the same moment cannot queue two promotions for the same page.
+    static PROCEDURE_RUN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _one_at_a_time = PROCEDURE_RUN_LOCK.lock();
     let counted = inbox
         .record_procedure_run(&label, &space, &wiki, &uri, &outcome, note.as_deref())
         .map_err(|e| format!("{e}"))?;

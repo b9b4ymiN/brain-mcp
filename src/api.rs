@@ -392,6 +392,13 @@ pub fn router(state: ConsoleApiState) -> Router {
         .route("/purge/execute", post(purge_execute))
         .route("/purge/status", get(purge_status))
         .with_state(state)
+        // Every answer here is per-session data (and `/access` answers can
+        // carry a new token's plaintext once): never let a browser or proxy
+        // keep a copy.
+        .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        ))
 }
 
 // ── errors ──────────────────────────────────────────────────────────────────
@@ -2411,6 +2418,24 @@ async fn access_space_add(
         Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
     };
     let name = body.name.trim().to_owned();
+    // A wiki with this name that already belongs to another space (for
+    // example the default space's wiki) cannot become a new space.
+    {
+        let st = engine.state.read();
+        if st.spaces.contains_key(&name) {
+            let wikis: Vec<String> = st.spaces.keys().cloned().collect();
+            let owner = registry
+                .current()
+                .space_map()
+                .space_for_wiki(&name, &wikis, st.default_wiki_name());
+            if owner != name && !owner.starts_with("unmapped:") {
+                return access_error(
+                    StatusCode::CONFLICT,
+                    format!("a wiki named '{name}' already holds the pages of space '{owner}'; pick another name"),
+                );
+            }
+        }
+    }
     if let Err(e) = registry.update(|f| crate::access_live::add_space(f, &name, page_write)) {
         return access_error(StatusCode::CONFLICT, e);
     }

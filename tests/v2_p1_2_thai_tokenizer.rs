@@ -63,7 +63,21 @@ async fn en_stem_index_is_rebuilt_when_config_switches_to_en_stem_th() {
     cfg.index.tokenizer = "en_stem_th".into();
     llm_wiki::config::save_global(&cfg, &h.config_path).unwrap();
 
-    // a new engine mounts the spaces again, as a restart after upgrade does
+    // A CLI command (any process but `serve`) must leave the index alone:
+    // an older server may still have it open.
+    llm_wiki::engine::set_rebuild_on_tokenizer_change(false);
+    {
+        let engine = WikiEngine::build(&h.config_path).unwrap();
+        let state = engine.state.read();
+        let space = state.space("personal").unwrap();
+        assert_eq!(
+            space.index_manager.tokenizer_on_disk().as_deref(),
+            Some("en_stem")
+        );
+    }
+
+    // the server mounts the spaces again, as a restart after upgrade does
+    llm_wiki::engine::set_rebuild_on_tokenizer_change(true);
     let engine = WikiEngine::build(&h.config_path).unwrap();
     {
         let state = engine.state.read();

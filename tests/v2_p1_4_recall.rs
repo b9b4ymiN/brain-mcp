@@ -148,3 +148,17 @@ async fn pages_linking_to_a_hit_are_added_one_hop() {
     assert_eq!(p["space"], "personal");
     assert!(p["snippet"].is_string());
 }
+
+// Query text that is not valid tantivy syntax (a field-like `word:` or an
+// unbalanced quote) still finds pages instead of quietly returning none.
+#[tokio::test]
+async fn query_syntax_errors_fall_back_to_plain_words() {
+    let h = harness();
+    page(&h, "coffee", "สูตรกาแฟดริป", "owner Best บดเมล็ดหยาบ");
+    llm_wiki::git::commit(&h.root().join("personal"), "pages").unwrap();
+    h.engine.rebuild_index("personal").unwrap();
+    for q in ["owner:Best กาแฟดริป", "\"กาแฟดริป", "กาแฟดริป (ร้อน"] {
+        let v = h.call(DESKTOP, "brain_recall", json!({"query": q, "expand": false})).await.unwrap();
+        assert_eq!(kinds(&v), vec!["page:wiki://personal/concepts/coffee"], "query {q}: {v}");
+    }
+}

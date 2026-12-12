@@ -51,7 +51,7 @@ Docker (the container already has the env vars):
 
 ```bash
 # crontab -e on the VM: Sunday 03:00
-0 3 * * 0 docker exec brain-mcp llm-wiki --config /data/config.toml brain consolidation-report --max-ai-groups 20 >> /var/log/brain-consolidation.log 2>&1
+0 3 * * 0 docker exec brain llm-wiki --config /data/config.toml brain consolidation-report --max-ai-groups 20 >> /var/log/brain-consolidation.log 2>&1
 ```
 
 systemd timer (no Docker):

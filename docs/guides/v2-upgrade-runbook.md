@@ -37,31 +37,44 @@ copy of `./data` mounted at `/data` in a throwaway container opens fine.
 
 ```bash
 cd <folder with docker-compose.yml>
-IMAGE=brain:<new tag>            # the image built from this series
+IMAGE=ghcr.io/b9b4ymin/brain-mcp:<new tag>   # or a tag you built locally
 
-# 0. See where you are (read only, server can stay up)
-docker compose exec brain llm-wiki recovery upgrade --dry-run
+# Every step below runs the NEW image. `docker compose exec brain ...`
+# would run the binary that is already running (the old one), which does
+# not know the v5 -> v6 step.
+run_new() {
+  docker run --rm \
+    -e LLM_WIKI_CONFIG=/data/config.toml \
+    -v "$PWD/$1:/data" \
+    -v "$PWD/config/config.toml:/data/config.toml:ro" \
+    "$IMAGE" "${@:2}"
+}
+
+# 0. See where you are (changes no data; it may create empty index
+#    folders, so run it while the server is stopped if you want no writes at all)
+run_new data recovery upgrade --dry-run
 
 # 1. Stop the server
 docker compose stop brain
 
-# 2. Back up: a plain copy, and an encrypted one
+# 2. Back up: a plain copy, and an encrypted one.
+#    The backup command only writes under /data (the store's own parent),
+#    so write it there and copy it out afterwards.
 sudo cp -a data data.pre-v6
-docker compose run --rm brain recovery backup --output /backups/pre-v6-$(date +%Y%m%d-%H%M) --format json
+STAMP=$(date +%Y%m%d-%H%M)
+run_new data recovery backup --output /data/pre-v6-$STAMP --format json
+sudo mv data/pre-v6-$STAMP backups/
 
 # 3. Rehearse on a copy, same path inside a throwaway container
 sudo cp -a data data-rehearsal
-docker run --rm \
-  -e LLM_WIKI_CONFIG=/data/config.toml \
-  -v "$PWD/data-rehearsal:/data" \
-  -v "$PWD/config/config.toml:/data/config.toml:ro" \
-  "$IMAGE" recovery upgrade
-# expect: Applied v3 → v4, v4 → v5, v5 → v6 (or fewer if you are past v3)
+run_new data-rehearsal recovery upgrade
+# expect: Applied v3 -> v4, v4 -> v5, v5 -> v6 (or fewer if you are past v3)
 
 # 4. Upgrade for real
-docker compose run --rm brain recovery upgrade
+run_new data recovery upgrade
 
-# 5. Start and check
+# 5. Point compose at the new image and start
+#    (set `image:` in docker-compose.yml to $IMAGE, or `docker tag "$IMAGE" brain:v0.11-watcher-fix`)
 docker compose up -d brain
 ```
 
@@ -114,4 +127,6 @@ llm-wiki --config /abs/path/config.toml recovery upgrade
 - The CLI on a scratch deployment: rolled back v6 → v3 three times, then a
   plain `recovery upgrade` took it to v6 with the same claims and events.
 - Not tested: your real store, the Docker commands above (no Docker here),
-  and how many entities your store merges.
+  and how many entities your store merges. `recovery backup` refusing a
+  path outside the store's parent was seen on the CLI here, which is why
+  step 2 writes under `/data` first.

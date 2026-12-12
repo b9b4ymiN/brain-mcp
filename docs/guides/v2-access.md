@@ -238,9 +238,10 @@ content first:
 
 - `brain_extract`: the space recorded when the chunk was ingested
   (`brain_ingest_source` stores it in `v2-pages.sqlite3`, table
-  `capture_spaces`). A chunk ingested before this change has no record and
-  counts as the default space. The caller must still hold that space, and
-  the extracted claims land in that space.
+  `capture_spaces`). A chunk with no record (ingested before this change,
+  or not a `brain_ingest_source` chunk) is refused, unless the token is an
+  admin token; then it counts as the default space. The caller must still
+  hold that space, and the extracted claims land in that space.
 - Console AI review: the proposal's space. When the space is `deny`, only
   the deterministic checks run (`ai_used: false`). When it is `allow`, the
   prompt carries only existing claims from that same space.
@@ -279,7 +280,9 @@ credential, the zcrew env file), never in a flow or a repo.
 
 **Activity per token.** Every MCP tool call is counted per token, per day,
 per tool, as ok / error / refused, with the time of the last call. Only the
-counts are kept, never arguments or results, for 90 days. Console › Access
+counts are kept, never arguments or results; rows older than 90 days are
+deleted (checked once a day, on the next call). A call to a tool name the
+server does not know is counted under `unknown`. Console › Access
 shows the last 7 days next to each token (hover for the tools it uses);
 `GET /api/v1/access/activity?days=N` returns the same as JSON. A token that is
 refused a lot is either misconfigured or being misused.

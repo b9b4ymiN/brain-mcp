@@ -809,8 +809,18 @@ async fn record_call(server: &McpServer, tool: &str, outcome: CallOutcome) {
     let Some(inbox) = server.page_inbox.clone() else {
         return;
     };
-    let token = server.access().name.clone();
-    let tool = tool.to_owned();
+    // The owner (legacy token or stdio) is "(owner)", a name no registry
+    // token can have, so it never mixes with a token named "owner".
+    let token = if server.access().kind == crate::access::PrincipalKind::Owner {
+        "(owner)".to_owned()
+    } else {
+        server.access().name.clone()
+    };
+    // Tool names come from the client: count a name that is not a tool as
+    // "unknown", so made-up names cannot add rows without limit.
+    static KNOWN: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(|| tools::tool_list().into_iter().map(|t| t.name.to_string()).collect());
+    let tool = if known.contains(tool) { tool.to_owned() } else { "unknown".to_owned() };
     let joined = tokio::task::spawn_blocking(move || inbox.record_token_call(&token, &tool, outcome)).await;
     match joined {
         Ok(Ok(())) => {}

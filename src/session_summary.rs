@@ -80,10 +80,27 @@ pub fn redact(text: &str) -> (String, Vec<String>) {
     (body, names)
 }
 
+/// Text safe inside a double-quoted YAML string: quotes, backslashes and
+/// every control or line-separator character become a space.
+fn yaml_safe(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '"' || c == '\\' || c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(max_chars)
+        .collect()
+}
+
 /// Page content for an approved summary.
 pub fn page_content(title: &str, summary: &str, client: &str, session_id: Option<&str>) -> String {
-    let title = title.replace(['"', '\n', '\r'], " ");
-    let client = client.replace(['"', '\n', '\r'], " ");
+    // At most 200 characters; a trailing backslash would escape the
+    // closing quote of the YAML string.
+    let title = yaml_safe(title, 200);
+    let client = yaml_safe(client, 200);
     let mut fm = format!(
         "---\ntitle: \"{title}\"\ntype: doc\nstatus: active\ntags:\n  - session-summary\nsource_client: \"{client}\"\n"
     );
@@ -104,6 +121,14 @@ pub fn page_content(title: &str, summary: &str, client: &str, session_id: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_cannot_break_the_frontmatter() {
+        let page = page_content("a\"b\\\u{0}c\u{85}d\u{2028}e\nf", "body", "cli\"x", None);
+        let fm_title = page.lines().nth(1).unwrap();
+        assert_eq!(fm_title, "title: \"a b  c d e f\"");
+        assert!(page.contains("source_client: \"cli x\""));
+    }
 
     #[test]
     fn redacts_common_secrets() {

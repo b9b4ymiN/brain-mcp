@@ -227,3 +227,31 @@ async fn agents_without_the_extract_scope_do_not_see_brain_extract() {
     let w = worker(&h, "glm-worker");
     assert!(h.tool_names(&w).await.contains(&"brain_extract".to_owned()));
 }
+
+// An operation that is not an ingested chunk has no recorded space, so its
+// text (here a company claim proposal) cannot be sent out through
+// brain_extract by a non-admin token.
+#[tokio::test]
+async fn an_operation_without_a_recorded_space_is_not_sent() {
+    let p = RecordingProvider::new(extraction_response());
+    let h = harness_with(p.clone());
+    let w = worker(&h, "glm-worker");
+    h.call(
+        &w,
+        "brain_propose",
+        json!({"operation_id": "co-claim", "subject": "ACME", "predicate": "ราคาเป้าหมาย",
+               "value": "ลับ", "utterance": "ข้อมูลบริษัท", "space": "company"}),
+    )
+    .await
+    .unwrap();
+    let err = h
+        .call(
+            &w,
+            "brain_extract",
+            json!({"capture_operation_id": "co-claim", "method": "llm_extraction"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("no space is recorded"), "{err}");
+    assert_eq!(p.calls(), 0);
+}

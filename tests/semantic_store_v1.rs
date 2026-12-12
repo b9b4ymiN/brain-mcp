@@ -410,3 +410,29 @@ fn read_capture_is_isolated_per_client() {
         Err(SemanticError::MissingDependency(_))
     ));
 }
+
+#[test]
+fn read_capture_refuses_an_operation_that_is_not_a_capture() {
+    // v2 review fix: brain_extract reads by operation id. A claim proposal's
+    // id must not decrypt the proposal (it may be in a space whose content
+    // must stay on the server).
+    let (_parent, _root, store, context) = fixture();
+    store
+        .capture(&context, capture("cap-for-proposal", b"source bytes"))
+        .unwrap();
+    store
+        .propose(
+            &context,
+            ProposeCommand {
+                operation_id: "a-proposal".to_owned(),
+                capture_operation_id: "cap-for-proposal".to_owned(),
+                draft: draft(),
+            },
+        )
+        .unwrap();
+    assert!(store.read_capture(&context, "cap-for-proposal").is_ok());
+    assert!(matches!(
+        store.read_capture(&context, "a-proposal"),
+        Err(SemanticError::MissingDependency(_))
+    ));
+}
