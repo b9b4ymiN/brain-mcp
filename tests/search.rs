@@ -621,3 +621,27 @@ fn search_ranking_custom_status_falls_back_to_unknown() {
         "stub (no map entry) and no-status should score the same; got {score_stub} vs {score_no_status}"
     );
 }
+
+// v2 P2.6: pages tied on score come back in slug order, so a rebuilt index
+// (different internal document order) answers exactly like the original.
+#[test]
+fn search_ties_are_ordered_by_slug_even_at_the_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_root = setup_repo(dir.path());
+    for name in ["f", "e", "d", "c", "b", "a"] {
+        write_page(
+            &wiki_root,
+            &format!("concepts/{name}.md"),
+            &concept_page("Same title", "identical tiebreak body"),
+        );
+    }
+    let mgr = build_index(dir.path(), &wiki_root);
+    let is = schema();
+    let opts = SearchOptions {
+        top_k: 3,
+        ..SearchOptions::default()
+    };
+    let results = search("tiebreak", &opts, &mgr.searcher().unwrap(), "test", &is).unwrap();
+    let slugs: Vec<&str> = results.results.iter().map(|r| r.slug.as_str()).collect();
+    assert_eq!(slugs, ["concepts/a", "concepts/b", "concepts/c"]);
+}
