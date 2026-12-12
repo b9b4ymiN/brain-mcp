@@ -87,9 +87,12 @@ pub fn create(
             // repo yet, and every page write needs one.
             if !path.join(".git").exists() {
                 git::init_repo(&path)?;
-                if let Ok(hash) = git::commit(&path, &format!("create: {name}")) {
-                    committed = !hash.is_empty();
-                }
+            }
+            // Make the first commit if there is none yet, also when an
+            // earlier run created `.git` but its commit failed.
+            if git::current_head(&path).is_none() {
+                let hash = git::commit(&path, &format!("create: {name}"))?;
+                committed = !hash.is_empty();
             }
             ensure_engine_dirs(config_path)?;
             if set_default {
