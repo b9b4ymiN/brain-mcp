@@ -28,17 +28,22 @@ pub fn spaces_create(
         wiki_root,
     )?;
 
-    // Hot reload: mount the new wiki in the running engine
-    if report.registered
-        && let Some(engine) = engine
-    {
-        let entry = WikiEntry {
-            name: name.to_string(),
-            path: report.path.clone(),
-            description: description.map(|s| s.to_string()),
-            remote: None,
-        };
-        engine.mount_wiki(&entry)?;
+    if let Some(engine) = engine {
+        // Hot reload: mount the new wiki in the running engine
+        if report.registered {
+            let entry = WikiEntry {
+                name: name.to_string(),
+                path: report.path.clone(),
+                description: description.map(|s| s.to_string()),
+                remote: None,
+            };
+            engine.mount_wiki(&entry)?;
+        }
+        // `spaces::create` saved the new default in the config file; keep the
+        // running engine in step, as `spaces_set_default` does.
+        if set_default {
+            engine.set_default(name)?;
+        }
     }
 
     Ok(report)
