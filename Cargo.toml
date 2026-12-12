@@ -55,6 +55,10 @@ jsonschema = "0.46"
 
 # Hashing
 sha2       = "0.11"
+# v2 P0.6: verify Cloudflare Access JWTs (RS256). Both already in the
+# dependency tree via rustls / hyper; listed directly so we may use them.
+ring       = "0.17"
+base64     = "0.22"
 hex        = "0.4"
 
 # Regex

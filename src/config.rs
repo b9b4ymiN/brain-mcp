@@ -579,10 +579,18 @@ impl ServeConfig {
             .as_ref()
             .map(|r| r.default_space().to_owned())
             .unwrap_or_else(|| crate::access::DEFAULT_SPACE.to_owned());
+        let cf_access = match registry.as_ref().and_then(|r| r.cloudflare_access()) {
+            Some(cfg) => Some(std::sync::Arc::new(
+                crate::cf_access::CfAccessVerifier::new(cfg.clone())
+                    .map_err(|e| anyhow::anyhow!("cloudflare_access: {e}"))?,
+            )),
+            None => None,
+        };
         let auth = crate::mcp::bearer_auth::McpAuth {
             legacy_tokens,
             registry,
             default_space,
+            cf_access,
         };
         let ip = self.effective_bind_ip();
         if !ip.is_loopback() && !auth.is_configured() {

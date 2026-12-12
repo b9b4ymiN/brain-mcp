@@ -118,8 +118,10 @@ impl Scope {
 pub struct TokenEntry {
     /// Client name, `[a-z0-9_-]`, 1–48 chars. Shown in audit rows and logs.
     pub name: String,
-    /// Lowercase hex SHA-256 of the bearer token.
-    pub sha256: String,
+    /// Lowercase hex SHA-256 of the bearer token. May be left out for an
+    /// entry used only through Cloudflare Access (`access_identities`).
+    #[serde(default)]
+    pub sha256: Option<String>,
     /// Granted scopes.
     pub scopes: Vec<Scope>,
     /// Spaces this token may read and write. `["*"]` means every space.
@@ -131,6 +133,11 @@ pub struct TokenEntry {
     /// Disable without deleting (default false).
     #[serde(default)]
     pub disabled: bool,
+    /// v2 P0.6: Cloudflare Access identities that act as this entry — the
+    /// `email` of a person or the `common_name` (Client ID) of a service
+    /// token, matched case-insensitively. Requires `[cloudflare_access]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access_identities: Vec<String>,
 }
 
 /// The whole registry file.
@@ -148,6 +155,9 @@ pub struct AccessFile {
     /// Registered tokens.
     #[serde(default)]
     pub tokens: Vec<TokenEntry>,
+    /// v2 P0.6: accept Cloudflare Access JWTs alongside bearer tokens.
+    #[serde(default)]
+    pub cloudflare_access: Option<crate::cf_access::CfAccessConfig>,
 }
 
 /// One `[[spaces]]` entry.
@@ -291,12 +301,14 @@ pub struct AccessRegistry {
     default_space: String,
     spaces: SpaceMap,
     tokens: Vec<LoadedToken>,
+    cloudflare_access: Option<crate::cf_access::CfAccessConfig>,
 }
 
 #[derive(Clone, Debug)]
 struct LoadedToken {
     entry: TokenEntry,
-    hash: [u8; 32],
+    /// `None` = no bearer token (Cloudflare Access only).
+    hash: Option<[u8; 32]>,
 }
 
 impl AccessRegistry {
@@ -334,21 +346,56 @@ impl AccessRegistry {
                 return Err(format!("wiki '{wiki}' is mapped to more than one space"));
             }
         }
+        let cloudflare_access = match file.cloudflare_access {
+            Some(cfg) => Some(cfg.validated()?),
+            None => None,
+        };
         let mut names = BTreeSet::new();
         let mut hashes = BTreeSet::new();
+        let mut identities = BTreeSet::new();
         let mut tokens = Vec::new();
         for entry in file.tokens {
             validate_token_name(&entry.name)?;
             if !names.insert(entry.name.clone()) {
                 return Err(format!("duplicate token name '{}'", entry.name));
             }
-            let hash = parse_sha256_hex(&entry.sha256)
-                .map_err(|e| format!("token '{}': {e}", entry.name))?;
-            if !hashes.insert(hash) {
+            let hash = match &entry.sha256 {
+                Some(hex) => {
+                    let hash = parse_sha256_hex(hex)
+                        .map_err(|e| format!("token '{}': {e}", entry.name))?;
+                    if !hashes.insert(hash) {
+                        return Err(format!(
+                            "token '{}': sha256 duplicates another entry",
+                            entry.name
+                        ));
+                    }
+                    Some(hash)
+                }
+                None => None,
+            };
+            if hash.is_none() && entry.access_identities.is_empty() {
                 return Err(format!(
-                    "token '{}': sha256 duplicates another entry",
+                    "token '{}': needs sha256 or access_identities",
                     entry.name
                 ));
+            }
+            if !entry.access_identities.is_empty() && cloudflare_access.is_none() {
+                return Err(format!(
+                    "token '{}': access_identities needs a [cloudflare_access] section",
+                    entry.name
+                ));
+            }
+            for identity in &entry.access_identities {
+                let key = identity.trim().to_lowercase();
+                if key.is_empty() {
+                    return Err(format!("token '{}': empty access identity", entry.name));
+                }
+                if !identities.insert(key) {
+                    return Err(format!(
+                        "token '{}': access identity '{identity}' is listed on more than one entry",
+                        entry.name
+                    ));
+                }
             }
             if entry.scopes.is_empty() {
                 return Err(format!("token '{}': scopes must not be empty", entry.name));
@@ -385,6 +432,7 @@ impl AccessRegistry {
             default_space,
             spaces,
             tokens,
+            cloudflare_access,
         })
     }
 
@@ -403,6 +451,32 @@ impl AccessRegistry {
         self.tokens.iter().map(|t| &t.entry)
     }
 
+    /// `[cloudflare_access]`, if configured (validated).
+    pub fn cloudflare_access(&self) -> Option<&crate::cf_access::CfAccessConfig> {
+        self.cloudflare_access.as_ref()
+    }
+
+    /// v2 P0.6: the enabled entry whose `access_identities` lists one of
+    /// `candidates` (case-insensitive), tried in order.
+    pub fn principal_for_identity(&self, candidates: &[&str]) -> Option<AccessPrincipal> {
+        for candidate in candidates {
+            let want = candidate.trim().to_lowercase();
+            if want.is_empty() {
+                continue;
+            }
+            if let Some(t) = self.tokens.iter().find(|t| {
+                !t.entry.disabled
+                    && t.entry
+                        .access_identities
+                        .iter()
+                        .any(|i| i.trim().to_lowercase() == want)
+            }) {
+                return Some(self.principal_for(&t.entry));
+            }
+        }
+        None
+    }
+
     /// Number of enabled tokens.
     pub fn enabled_count(&self) -> usize {
         self.tokens.iter().filter(|t| !t.entry.disabled).count()
@@ -416,7 +490,9 @@ impl AccessRegistry {
         let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
         let mut found: Option<&LoadedToken> = None;
         for token in &self.tokens {
-            let matched = crate::api::constant_time_eq(&token.hash, &digest);
+            let matched = token
+                .hash
+                .is_some_and(|h| crate::api::constant_time_eq(&h, &digest));
             if matched && !token.entry.disabled && found.is_none() {
                 found = Some(token);
             }

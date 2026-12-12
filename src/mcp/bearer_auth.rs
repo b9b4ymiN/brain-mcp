@@ -116,6 +116,9 @@ pub struct McpAuth {
     pub registry: Option<AccessRegistry>,
     /// Default space used for the owner principal.
     pub default_space: String,
+    /// v2 P0.6: Cloudflare Access JWT verifier (from the registry's
+    /// `[cloudflare_access]`). Accepted alongside bearer tokens.
+    pub cf_access: Option<Arc<crate::cf_access::CfAccessVerifier>>,
 }
 
 impl McpAuth {
@@ -126,6 +129,20 @@ impl McpAuth {
                 .registry
                 .as_ref()
                 .is_some_and(|r| r.enabled_count() > 0)
+    }
+
+    /// v2 P0.6: verify a `Cf-Access-Jwt-Assertion` value and map its
+    /// identity to a registry entry. `Err` carries a log-safe reason.
+    pub async fn resolve_cf_access(&self, jwt: &str) -> Result<AccessPrincipal, String> {
+        let verifier = self
+            .cf_access
+            .as_ref()
+            .ok_or("Cloudflare Access is not configured")?;
+        let identity = verifier.verify(jwt).await?;
+        self.registry
+            .as_ref()
+            .and_then(|r| r.principal_for_identity(&identity.candidates()))
+            .ok_or_else(|| "Cloudflare Access identity is not in the token registry".to_owned())
     }
 
     /// Resolve a presented bearer token to a principal. Checks every legacy
@@ -198,13 +215,40 @@ async fn require_principal(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(provided) = extract_bearer(req.headers()) else {
-        tracing::warn!("mcp auth: missing or malformed Authorization header");
-        return unauthorized();
-    };
-    let Some(principal) = auth.resolve_bearer(provided) else {
-        tracing::warn!("mcp auth: token mismatch");
-        return unauthorized();
+    // 1. A bearer token we know (registry or legacy) wins.
+    let bearer = extract_bearer(req.headers()).and_then(|t| auth.resolve_bearer(t));
+    let principal = match bearer {
+        Some(p) => p,
+        None => {
+            // 2. v2 P0.6: a Cloudflare Access JWT. Cloudflare may forward
+            //    its own Authorization header from a Managed-OAuth client,
+            //    so an unknown bearer value does not fail the request when
+            //    a valid Access JWT is present.
+            let jwt = req
+                .headers()
+                .get(crate::cf_access::CF_ACCESS_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            match (jwt, auth.cf_access.is_some()) {
+                (Some(jwt), true) => match auth.resolve_cf_access(&jwt).await {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        tracing::warn!(%reason, "mcp auth: Cloudflare Access JWT refused");
+                        return unauthorized();
+                    }
+                },
+                _ => {
+                    if extract_bearer(req.headers()).is_some() {
+                        tracing::warn!("mcp auth: token mismatch");
+                    } else {
+                        tracing::warn!("mcp auth: missing or malformed Authorization header");
+                    }
+                    return unauthorized();
+                }
+            }
+        }
     };
     tracing::debug!(principal = %principal.name, "mcp auth: authenticated");
     req.extensions_mut()

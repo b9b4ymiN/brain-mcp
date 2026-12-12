@@ -90,6 +90,7 @@ pub fn harness() -> Harness {
         legacy_tokens: vec![OWNER_LEGACY.to_owned()],
         registry: Some(AccessRegistry::from_toml(&registry_toml()).unwrap()),
         default_space: "personal".to_owned(),
+        cf_access: None,
     });
     Harness {
         dir,
