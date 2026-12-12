@@ -1437,6 +1437,10 @@ pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> To
 /// at the store layer (`propose_inference` requires the `"propose"` client
 /// capability via `brain_context`).
 pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    // v2 P0.4: `uri` (+ `content`) makes this a page proposal.
+    if args.contains_key("uri") {
+        return super::v2::handle_page_propose(server, args);
+    }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
@@ -1501,6 +1505,19 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
 }
 
 pub fn handle_brain_confirm(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    let decision = arg_str(args, "decision").unwrap_or_else(|| "approve".to_owned());
+    // v2 P0.4: a page proposal id.
+    if let Some(proposal_id) = arg_str(args, "proposal_id")
+        && let Some(result) = super::v2::handle_page_confirm(server, &proposal_id, &decision)
+    {
+        return result;
+    }
+    if arg_str(args, "proposal_id").is_some() {
+        return Err("unknown proposal_id".to_owned());
+    }
+    if decision != "approve" {
+        return Err("decision=reject applies to page proposals (proposal_id)".to_owned());
+    }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };

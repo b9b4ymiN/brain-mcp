@@ -175,6 +175,8 @@ pub struct ConsoleApiState {
     /// [`Self::with_engine`]), those endpoints can read `EngineState` and call
     /// `ops::stats` / `ops::index::*`.
     pub engine: Option<Arc<crate::engine::WikiEngine>>,
+    /// v2 P0.4 page Inbox (`/pages/*` routes). `None` → those routes 404.
+    pub page_inbox: Option<Arc<crate::page_inbox::PageInbox>>,
 }
 
 impl ConsoleApiState {
@@ -227,6 +229,7 @@ impl ConsoleApiState {
             ai_provider: None,       // Phase 3 — set via with_ai_provider builder
             subject_validator: None, // Phase 1.5 — set via with_subject_validator
             engine: None,            // Console-expansion — set via with_engine builder
+            page_inbox: None,        // v2 P0.4 — set via with_page_inbox builder
         }
     }
 
@@ -255,6 +258,13 @@ impl ConsoleApiState {
     /// data. Production wires this via `server::serve`; tests that exercise
     /// engine-backed endpoints pass `Some(...)`; tests that don't leave it
     /// `None`.
+    /// Attach the v2 page Inbox (P0.4) so the Console can list, approve and
+    /// reject agent page proposals.
+    pub fn with_page_inbox(mut self, inbox: Arc<crate::page_inbox::PageInbox>) -> Self {
+        self.page_inbox = Some(inbox);
+        self
+    }
+
     pub fn with_engine(mut self, engine: Arc<crate::engine::WikiEngine>) -> Self {
         self.engine = Some(engine);
         self
@@ -337,6 +347,10 @@ pub fn router(state: ConsoleApiState) -> Router {
         .route("/inbox/{proposal_id}/approve", post(approve))
         .route("/inbox/{proposal_id}/reject", post(reject))
         .route("/inbox/{proposal_id}/supersede", post(supersede))
+        .route("/pages/inbox", get(pages_inbox))
+        .route("/pages/audit", get(pages_audit))
+        .route("/pages/inbox/{proposal_id}/approve", post(pages_approve))
+        .route("/pages/inbox/{proposal_id}/reject", post(pages_reject))
         .route("/galaxy", get(galaxy))
         // Console-expansion (2026-07-25) — engine-backed read surfaces.
         .route("/status", get(status))
@@ -1881,6 +1895,89 @@ async fn reauth(
 }
 
 // ── review routes ───────────────────────────────────────────────────────────
+
+// ── v2 P0.4 page Inbox ───────────────────────────────────────────────────────
+
+/// Principal label the Console acts as when it approves/rejects pages.
+const CONSOLE_ACTOR: &str = "console";
+
+fn page_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    (
+        status,
+        Json(json!({"error": "page_inbox", "message": message.to_string()})),
+    )
+        .into_response()
+}
+
+async fn pages_inbox(State(state): State<ConsoleApiState>, _session: AuthSession) -> Response {
+    let Some(inbox) = state.page_inbox.clone() else {
+        return page_error(StatusCode::NOT_FOUND, "page inbox not enabled");
+    };
+    match inbox.list_pending() {
+        Ok(list) => Json(json!({"count": list.len(), "proposals": list})).into_response(),
+        Err(e) => page_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PagesAuditQuery {
+    limit: Option<usize>,
+}
+
+async fn pages_audit(
+    State(state): State<ConsoleApiState>,
+    _session: AuthSession,
+    Query(q): Query<PagesAuditQuery>,
+) -> Response {
+    let Some(inbox) = state.page_inbox.clone() else {
+        return page_error(StatusCode::NOT_FOUND, "page inbox not enabled");
+    };
+    match inbox.audit_log(q.limit.unwrap_or(100).min(1000)) {
+        Ok(rows) => Json(json!({"count": rows.len(), "entries": rows})).into_response(),
+        Err(e) => page_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn pages_approve(
+    State(state): State<ConsoleApiState>,
+    _session: CsrfSession,
+    Path(proposal_id): Path<String>,
+) -> Response {
+    let (Some(inbox), Some(engine)) = (state.page_inbox.clone(), state.engine.clone()) else {
+        return page_error(StatusCode::NOT_FOUND, "page inbox not enabled");
+    };
+    let actor = crate::page_inbox::Actor {
+        label: CONSOLE_ACTOR.to_owned(),
+        is_admin: true,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        crate::page_inbox::approve_page(&engine, &inbox, &proposal_id, &actor, |_| true)
+    })
+    .await;
+    match result {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => page_error(StatusCode::CONFLICT, e),
+        Err(e) => page_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn pages_reject(
+    State(state): State<ConsoleApiState>,
+    _session: CsrfSession,
+    Path(proposal_id): Path<String>,
+) -> Response {
+    let Some(inbox) = state.page_inbox.clone() else {
+        return page_error(StatusCode::NOT_FOUND, "page inbox not enabled");
+    };
+    let actor = crate::page_inbox::Actor {
+        label: CONSOLE_ACTOR.to_owned(),
+        is_admin: true,
+    };
+    match crate::page_inbox::reject_page(&inbox, &proposal_id, &actor, |_| true) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => page_error(StatusCode::CONFLICT, e),
+    }
+}
 
 async fn approve(
     State(state): State<ConsoleApiState>,

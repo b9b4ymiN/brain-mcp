@@ -160,6 +160,32 @@ pub struct SpaceDef {
     /// Default: the wiki with the same name as the space.
     #[serde(default)]
     pub wiki: Option<String>,
+    /// v2 P0.4: what happens when an agent writes a page in this space.
+    /// `auto` = written at once (audit row + attributed git commit),
+    /// `inbox` = waits in the page Inbox for approval. Default: `auto` for
+    /// the default space, `inbox` for every other space. Profile and
+    /// procedure pages always go to the Inbox whatever this says.
+    #[serde(default)]
+    pub page_write: Option<PageWrite>,
+}
+
+/// Page write policy for a space (v2 P0.4).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PageWrite {
+    /// Write at once; still audited and committed with token + space.
+    Auto,
+    /// Queue for approval by a different token (or an admin).
+    Inbox,
+}
+
+impl PageWrite {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PageWrite::Auto => "auto",
+            PageWrite::Inbox => "inbox",
+        }
+    }
 }
 
 /// Space ↔ wiki mapping (v2 P0.2/P0.3). Pages belong to the space of the
@@ -191,6 +217,24 @@ impl SpaceMap {
     /// The default space (existing data with no space belongs here).
     pub fn default_space(&self) -> &str {
         &self.default_space
+    }
+
+    /// Page write policy for `space` (v2 P0.4): the space's `page_write`
+    /// setting, else `auto` for the default space and `inbox` otherwise.
+    pub fn page_write(&self, space: &str) -> PageWrite {
+        if let Some(policy) = self
+            .defs
+            .iter()
+            .find(|d| d.name == space)
+            .and_then(|d| d.page_write)
+        {
+            return policy;
+        }
+        if space == self.default_space {
+            PageWrite::Auto
+        } else {
+            PageWrite::Inbox
+        }
     }
 
     /// The wiki that holds `space`'s pages, given the registered wikis and
@@ -760,8 +804,13 @@ mod tests {
             vec![SpaceDef {
                 name: "company".to_owned(),
                 wiki: Some("notes".to_owned()),
+                page_write: Some(PageWrite::Auto),
             }],
         );
+        assert_eq!(map.page_write("company"), PageWrite::Auto);
+        assert_eq!(map.page_write("personal"), PageWrite::Auto);
+        assert_eq!(map.page_write("other"), PageWrite::Inbox);
+        assert_eq!(SpaceMap::default().page_write("company"), PageWrite::Inbox);
         assert_eq!(
             map.wiki_for_space("company", &wikis, "main").as_deref(),
             Some("notes")

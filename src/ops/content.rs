@@ -290,6 +290,74 @@ pub fn content_write(
     })
 }
 
+/// v2 P0.4: write one page as a durable, attributed change. Validates the
+/// new content with a dry-run ingest BEFORE committing (on failure the old
+/// file is restored, or the new file removed, so the tree stays clean), then
+/// commits only that file with `message` — which names who wrote it and in
+/// which space — and refreshes the index.
+pub fn content_write_attributed(
+    engine: &EngineState,
+    manager: &WikiEngine,
+    uri: &str,
+    wiki_flag: Option<&str>,
+    content: &str,
+    message: &str,
+) -> Result<WriteResult> {
+    let (entry, slug) = WikiUri::resolve(uri, wiki_flag, &engine.config)?;
+    let wiki_name = entry.name.clone();
+    let space = engine.space(&wiki_name)?;
+    let wiki_root = space.wiki_root.clone();
+    let repo_root = space.repo_root.clone();
+    let candidates = [
+        wiki_root.join(format!("{}.md", slug.as_str())),
+        wiki_root.join(slug.as_str()).join("index.md"),
+    ];
+    let previous: Vec<(PathBuf, Option<Vec<u8>>)> = candidates
+        .iter()
+        .map(|p| (p.clone(), std::fs::read(p).ok()))
+        .collect();
+    let path = markdown::write_page(slug.as_str(), content, &wiki_root)?;
+    let rel = path
+        .strip_prefix(&wiki_root)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| slug.as_str().to_string());
+    let restore = || {
+        for (p, old) in &previous {
+            match old {
+                Some(bytes) => {
+                    let _ = std::fs::write(p, bytes);
+                }
+                None => {
+                    if p == &path {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    };
+    if let Err(e) = crate::ops::ingest_with_redact(
+        engine, manager, &rel, /* dry_run */ true, false, &wiki_name,
+    ) {
+        restore();
+        return Err(e);
+    }
+    let commit_sha = match git::commit_paths(&repo_root, &[path.as_path()], message) {
+        Ok(sha) => sha,
+        Err(e) => {
+            restore();
+            return Err(e);
+        }
+    };
+    let index_report = manager.refresh_index(&wiki_name).ok();
+    Ok(WriteResult {
+        bytes_written: content.len(),
+        path,
+        slug: slug.as_str().to_string(),
+        commit_sha: Some(commit_sha),
+        index_report,
+    })
+}
+
 /// Force-commit a single path when ingest's auto_commit is disabled.
 /// Returns the commit oid, or empty string when the file was unchanged.
 fn commit_with_fallback(repo_root: &Path, path: &Path, slug: &str) -> Result<String> {

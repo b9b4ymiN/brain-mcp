@@ -172,6 +172,20 @@ pub fn prepare_args(
         }
         // P0.3: claim writes land in one space — the explicit `space` arg or
         // the caller's default space — which must be granted.
+        // P0.4: a page proposal's space is the space of the page's wiki.
+        "brain_propose" if arg_str(&args, "uri").is_some() => {
+            let uri = arg_str(&args, "uri").unwrap_or_default();
+            let wiki = page_wiki(server, &uri, arg_str(&args, "wiki").as_deref())?;
+            let space = server.space_of_wiki(&wiki);
+            if let Some(asked) = arg_str(&args, "space")
+                && asked != space
+            {
+                return Err(format!("page {uri} belongs to space '{space}', not '{asked}'"));
+            }
+            server.require_space(&space)?;
+            args.insert("space".to_owned(), Value::String(space));
+            args.insert("wiki".to_owned(), Value::String(wiki));
+        }
         "brain_propose" | "brain_capture" | "brain_extract" => {
             let space = arg_str(&args, "space")
                 .unwrap_or_else(|| server.access().default_space.clone());
@@ -350,6 +364,74 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
     });
     let s = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
     ok_text(s)
+}
+
+// ── page proposals (P0.4) ─────────────────────────────────────────────────────
+
+fn page_actor(server: &McpServer) -> crate::page_inbox::Actor {
+    crate::page_inbox::Actor {
+        label: server.access().label(),
+        is_admin: server.access().is_admin(),
+    }
+}
+
+/// `brain_propose` with `uri` + `content`: route a page write through the
+/// space policy. `space` and `wiki` were resolved and checked by
+/// [`prepare_args`].
+pub fn handle_page_propose(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    let Some(inbox) = &server.page_inbox else {
+        return Err("page writes are not enabled on this server (no page inbox)".to_owned());
+    };
+    let uri = arg_str_req(args, "uri")?;
+    let content = arg_str_req(args, "content")?;
+    let wiki = match arg_str(args, "wiki") {
+        Some(w) => w,
+        None => page_wiki(server, &uri, None)?,
+    };
+    let space = arg_str(args, "space").unwrap_or_else(|| server.space_of_wiki(&wiki));
+    server.require_space(&space)?;
+    let uri = crate::ops::canonicalize_uri_for_content(&uri, &content);
+    let policy = server.space_map().page_write(&space);
+    let outcome = crate::page_inbox::submit_page_write(
+        &server.manager,
+        inbox,
+        &page_actor(server),
+        policy,
+        &space,
+        &wiki,
+        &uri,
+        &content,
+    )
+    .map_err(|e| format!("{e}"))?;
+    let s = serde_json::to_string_pretty(&outcome).map_err(|e| format!("{e}"))?;
+    ok_text(s)
+}
+
+/// `brain_confirm` with a page proposal id: approve (default) or reject.
+/// Returns `None` when `proposal_id` is not a page proposal.
+pub fn handle_page_confirm(
+    server: &McpServer,
+    proposal_id: &str,
+    decision: &str,
+) -> Option<ToolHandlerResult> {
+    let inbox = server.page_inbox.as_ref()?;
+    match inbox.get(proposal_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(e) => return Some(Err(format!("{e}"))),
+    }
+    let actor = page_actor(server);
+    let may = |space: &str| server.access().can_use_space(space);
+    let result = match decision {
+        "approve" => crate::page_inbox::approve_page(&server.manager, inbox, proposal_id, &actor, may),
+        "reject" => crate::page_inbox::reject_page(inbox, proposal_id, &actor, may),
+        other => return Some(Err(format!("decision must be approve or reject, not '{other}'"))),
+    };
+    Some(
+        result
+            .map_err(|e| format!("{e}"))
+            .and_then(|v| ok_text(serde_json::to_string_pretty(&v).map_err(|e| format!("{e}"))?)),
+    )
 }
 
 #[cfg(test)]

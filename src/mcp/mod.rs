@@ -60,6 +60,9 @@ pub struct McpServer {
     /// tools return "brain not initialized". When Some, brain_search/get/status
     /// query the semantic ledger.
     pub semantic_store: Option<Arc<crate::semantic::SemanticStore>>,
+    /// v2 P0.4 page Inbox + audit log. Agent page writes (`brain_propose`
+    /// with `uri`) are refused when this is not attached.
+    pub page_inbox: Option<Arc<crate::page_inbox::PageInbox>>,
     /// Optional AI provider for `brain_extract` (Task D3). When None,
     /// `brain_extract` returns an error rather than silently no-op-ing —
     /// there is no default/mock provider wired in here (Phase D "NO MOCK"
@@ -117,6 +120,7 @@ impl McpServer {
             web_refresh_tx: None,
             auth_policy: None,
             semantic_store: None,
+            page_inbox: None,
             ai_provider: None,
             principal: owner_principal(),
             access: Arc::new(crate::access::AccessPrincipal::owner(
@@ -143,6 +147,7 @@ impl McpServer {
             web_refresh_tx: None,
             auth_policy: Some(policy),
             semantic_store: None,
+            page_inbox: None,
             ai_provider: None,
             access: Arc::new(crate::access::AccessPrincipal::owner(
                 crate::access::DEFAULT_SPACE,
@@ -310,6 +315,12 @@ impl McpServer {
         self
     }
 
+    /// Attach the v2 page Inbox (P0.4).
+    pub fn with_page_inbox(mut self, inbox: Arc<crate::page_inbox::PageInbox>) -> Self {
+        self.page_inbox = Some(inbox);
+        self
+    }
+
     /// Attach an `AiProvider` so `brain_extract` can run real extraction
     /// (Task D3). Without this, `brain_extract` errors rather than
     /// fabricating a response.
@@ -427,6 +438,7 @@ impl McpServer {
             web_refresh_tx: Some(web_refresh_tx),
             auth_policy: None,
             semantic_store: None,
+            page_inbox: None,
             ai_provider: None,
             principal: owner_principal(),
             access: Arc::new(crate::access::AccessPrincipal::owner(

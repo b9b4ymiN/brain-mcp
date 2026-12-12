@@ -4,6 +4,8 @@
 
 /// v2 access control: per-token registry with scopes and spaces.
 pub mod access;
+/// v2 P0.4 page write policy: page Inbox + audit log.
+pub mod page_inbox;
 /// ACP (Agent Client Protocol) transport and session handling.
 pub mod acp;
 /// Console HTTP JSON API (Phase E Task E0.2) — browser-facing `/api/v1/*`

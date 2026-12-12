@@ -207,6 +207,9 @@ async fn serve_http(
                 )
                 .with_engine(engine.clone())
                 .with_subject_validator(subject_validator);
+                if let Some(inbox) = &server.page_inbox {
+                    state = state.with_page_inbox(inbox.clone());
+                }
                 if let Some(p) = &console_provider {
                     state = state.with_ai_provider(p.clone());
                 }
@@ -578,6 +581,16 @@ pub async fn serve(
     };
     if let Some(store) = semantic_store {
         mcp_server = mcp_server.with_semantic_store(store);
+    }
+    // v2 P0.4: page Inbox + audit log at state_dir/v2-pages.sqlite3.
+    match crate::page_inbox::PageInbox::open_in(&state_dir) {
+        Ok(inbox) => {
+            tracing::info!(path = %inbox.path().display(), "v2 page inbox opened");
+            mcp_server = mcp_server.with_page_inbox(Arc::new(inbox));
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to open v2 page inbox; agent page writes disabled");
+        }
     }
     // Task F2.3: attach the per-source byte cap + per-client rate limiter to
     // the hot path. `serve()` is the only production constructor for McpServer

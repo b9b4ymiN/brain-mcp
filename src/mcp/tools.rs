@@ -607,13 +607,15 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_confirm",
-            "Confirm a proposed claim in the semantic brain",
+            "Approve (or reject) a proposal: a claim you proposed (proposal_operation_id) or any pending page proposal (proposal_id). You cannot approve your own page proposal unless you are an admin.",
             schema(
                 json!({
-                    "operation_id": str_prop("Unique operation id"),
-                    "proposal_operation_id": str_prop("The capture operation id to confirm"),
+                    "operation_id": opt_str("Unique operation id (required for claims)"),
+                    "proposal_operation_id": opt_str("The capture/propose operation id of a claim to confirm"),
+                    "proposal_id": opt_str("Id of a pending proposal (returned by brain_propose)"),
+                    "decision": opt_str("approve (default) or reject — reject applies to page proposals"),
                 }),
-                &["operation_id", "proposal_operation_id"],
+                &[],
             ),
         ),
         Tool::new(
@@ -634,13 +636,15 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_propose",
-            "Propose a claim derived by inference (AI worker write path) — always status 'proposed', never auto-confirmed",
+            "Propose a change. A claim: give operation_id, subject, predicate, value — always 'proposed', never auto-confirmed. A page: give uri and content (full Markdown with frontmatter) — written at once where the space allows it, otherwise queued for approval; profile and procedure pages always need approval.",
             schema(
                 json!({
-                    "operation_id": str_prop("Unique operation id (for idempotency)"),
-                    "subject": str_prop("Claim subject"),
-                    "predicate": str_prop("Claim predicate"),
-                    "value": str_prop("Claim value"),
+                    "operation_id": opt_str("Unique operation id (for idempotency; required for claims)"),
+                    "subject": opt_str("Claim subject"),
+                    "predicate": opt_str("Claim predicate"),
+                    "value": opt_str("Claim value"),
+                    "uri": opt_str("Page to write, e.g. wiki://personal/concepts/x (page proposals)"),
+                    "content": opt_str("Full page content including frontmatter (page proposals)"),
                     "domain": opt_str("Optional domain tag (e.g. stocks, projects). Entity Identity Reform: domain is a categorization tag, not part of entity identity."),
                     "method": opt_str("Inference method (e.g. llm_extraction). Default: agent"),
                     "model": opt_str("Model name/id used for the inference"),
@@ -649,7 +653,7 @@ pub fn tool_list() -> Vec<Tool> {
                     "space": opt_str("Space the claim belongs to (default: your token's default space)"),
                     "evidence_capture_operation_ids": opt_str("Comma-separated capture operation ids backing this inference (omit for an unsupported/no-evidence proposal)"),
                 }),
-                &["operation_id", "subject", "predicate", "value"],
+                &[],
             ),
         ),
     ];

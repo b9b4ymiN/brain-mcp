@@ -80,8 +80,11 @@ pub fn harness() -> Harness {
     let (store, _admin) =
         SemanticStore::create(&semantic_root, SemanticConfig::enabled_for(dir.path())).unwrap();
     let store = Arc::new(store);
+    let page_inbox =
+        Arc::new(llm_wiki::page_inbox::PageInbox::open_in(dir.path().join("state")).unwrap());
     let server = McpServer::new(engine.clone())
         .with_semantic_store(store.clone())
+        .with_page_inbox(page_inbox)
         .with_auth_policy(AuthPolicy::default(), llm_wiki::mcp::owner_principal());
     let auth = Arc::new(McpAuth {
         legacy_tokens: vec![OWNER_LEGACY.to_owned()],
