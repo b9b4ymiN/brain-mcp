@@ -228,14 +228,24 @@ async fn serve_http(
         store: server.semantic_store.clone(),
     };
 
-    // Resolve MCP Bearer tokens. Empty + loopback = backward compat (no auth).
-    // Empty + public bind = fail-closed (resolve_mcp_tokens already errored).
-    let mcp_tokens = Arc::new(serve_cfg.resolve_mcp_tokens()?);
-    // `Some(layer)` only when tokens are configured; `None` keeps `/mcp` open
-    // (default loopback dev setup). `FromFnLayer` holds an `Arc`, so the
-    // later `.clone()` per branch is cheap.
-    let mcp_auth_layer =
-        (!mcp_tokens.is_empty()).then(|| crate::mcp::bearer_auth::layer(mcp_tokens.clone()));
+    // Resolve MCP auth (v2 P0.1): legacy BRAIN_MCP_TOKENS (owner) + token
+    // registry (scoped principals). Nothing configured + loopback = backward
+    // compat (no auth). Nothing configured + non-loopback bind = fail-closed
+    // (resolve_mcp_auth already errored).
+    let mcp_auth = Arc::new(serve_cfg.resolve_mcp_auth()?);
+    if let Some(registry) = &mcp_auth.registry {
+        tracing::info!(
+            tokens = registry.enabled_count(),
+            default_space = registry.default_space(),
+            "MCP token registry loaded"
+        );
+    }
+    // `Some(layer)` only when some auth is configured; `None` keeps `/mcp`
+    // open (default loopback dev setup). `FromFnLayer` holds an `Arc`, so
+    // the later `.clone()` per branch is cheap.
+    let mcp_auth_layer = mcp_auth
+        .is_configured()
+        .then(|| crate::mcp::bearer_auth::layer_with(mcp_auth.clone()));
 
     let router = if serve_cfg.mcp_stateful_mode {
         let service: StreamableHttpService<McpServer, LocalSessionManager> =

@@ -5,7 +5,7 @@ use clap::Parser;
 
 use llm_wiki::cli::{
     Cli, Commands, ConfigAction, ContentAction, IndexAction, LogsAction, RecoveryAction,
-    SchemaAction, SpacesAction, WebAction,
+    SchemaAction, SpacesAction, TokenAction, WebAction,
 };
 use llm_wiki::config;
 use llm_wiki::engine::WikiEngine;
@@ -40,6 +40,82 @@ fn selected_wiki_paths(
         .to_string_lossy()
         .replace('\\', "/");
     Ok((wiki_name, repo_root, wiki_root))
+}
+
+/// `llm-wiki token ...` (v2 P0.1). Never writes a token to disk or logs.
+fn run_token_command(action: TokenAction) -> Result<()> {
+    use llm_wiki::access;
+    let split = |raw: &str| -> Vec<String> {
+        raw.split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    match action {
+        TokenAction::New {
+            name,
+            scopes,
+            spaces,
+        } => {
+            access::validate_token_name(&name).map_err(anyhow::Error::msg)?;
+            let scopes: Vec<access::Scope> = split(&scopes)
+                .iter()
+                .map(|s| access::Scope::parse(s))
+                .collect::<std::result::Result<_, _>>()
+                .map_err(anyhow::Error::msg)?;
+            let spaces = split(&spaces);
+            for space in &spaces {
+                if space != "*" {
+                    access::validate_space_name(space).map_err(anyhow::Error::msg)?;
+                }
+            }
+            if scopes.is_empty() || spaces.is_empty() {
+                anyhow::bail!("--scopes and --spaces must not be empty");
+            }
+            let token = access::generate_token();
+            let block = access::render_token_block(
+                &name,
+                &access::token_sha256_hex(&token),
+                &scopes,
+                &spaces,
+            );
+            // Validate the block parses exactly as the server will read it.
+            access::AccessRegistry::from_toml(&block).map_err(anyhow::Error::msg)?;
+            println!("Token for '{name}' (shown once, give it to the client):\n");
+            println!("  {token}\n");
+            println!("Add this block to your MCP access file:\n");
+            print!("{block}");
+        }
+        TokenAction::Hash => {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let token = line.trim();
+            if token.is_empty() {
+                anyhow::bail!("no token on stdin");
+            }
+            println!("{}", access::token_sha256_hex(token));
+        }
+        TokenAction::Check { path } => {
+            let registry = access::AccessRegistry::load(&path)?;
+            println!(
+                "OK: {} token(s), {} enabled, default space '{}'",
+                registry.entries().count(),
+                registry.enabled_count(),
+                registry.default_space()
+            );
+            for entry in registry.entries() {
+                let scopes: Vec<&str> = entry.scopes.iter().map(|s| s.as_str()).collect();
+                println!(
+                    "  {}{}  scopes=[{}]  spaces=[{}]",
+                    entry.name,
+                    if entry.disabled { " (disabled)" } else { "" },
+                    scopes.join(","),
+                    entry.spaces.join(",")
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -916,6 +992,7 @@ fn main() -> Result<()> {
         // common shape is `--output /data/backups/<date>` (under the data
         // volume) and an external cron copies the result onto the `/backups`
         // bind-mount for off-host rotation.
+        Commands::Token { action } => run_token_command(action)?,
         Commands::Recovery { action } => match action {
             RecoveryAction::Backup { output, format } => {
                 let (state_dir, semantic_root) = {

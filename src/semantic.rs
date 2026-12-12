@@ -1396,6 +1396,71 @@ impl SemanticStore {
         })
     }
 
+    /// Registers (or resolves) a client like `register_client_scoped`, then
+    /// makes its store-layer grants exactly `capabilities` (v2 P0.1).
+    ///
+    /// Used for clients whose grants come from an operator-controlled source
+    /// of truth — the MCP token registry — where editing a token's scopes
+    /// must take effect on the next call, including narrowing. Unlike
+    /// `register_client_scoped` (first-write-wins), this both grants and
+    /// revokes. The client identity (UUID) is stable across calls, so
+    /// idempotency scope survives scope edits.
+    pub fn sync_client_capabilities(
+        &self,
+        label: &str,
+        capabilities: &[&str],
+    ) -> Result<TrustedContext> {
+        let context = self.register_client_scoped(label, capabilities)?;
+        let _maintenance = self.coordinator.maintenance.read();
+        let _writer = self.coordinator.writer.lock();
+        let mut connection = open_connection(&self.root)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let active = ActiveTransaction::new(&self.coordinator);
+        let client_id = context.client_id.to_string();
+        let current: Vec<String> = {
+            let mut statement = transaction
+                .prepare("SELECT capability FROM client_capabilities WHERE client_id=?1")
+                .map_err(database_error)?;
+            let rows = statement
+                .query_map([&client_id], |row| row.get::<_, String>(0))
+                .map_err(database_error)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(database_error)?
+        };
+        let mut changed = false;
+        for existing in &current {
+            if !capabilities.contains(&existing.as_str()) {
+                transaction
+                    .execute(
+                        "DELETE FROM client_capabilities WHERE client_id=?1 AND capability=?2",
+                        params![client_id, existing],
+                    )
+                    .map_err(database_error)?;
+                changed = true;
+            }
+        }
+        for wanted in capabilities {
+            if !current.iter().any(|c| c == wanted) {
+                transaction
+                    .execute(
+                        "INSERT INTO client_capabilities(client_id,capability,granted_at) VALUES (?1,?2,?3)",
+                        params![client_id, wanted, self.clock.now().to_rfc3339()],
+                    )
+                    .map_err(database_error)?;
+                changed = true;
+            }
+        }
+        if changed {
+            transaction.commit().map_err(database_error)?;
+        } else {
+            transaction.rollback().map_err(database_error)?;
+        }
+        drop(active);
+        Ok(context)
+    }
+
     /// Snapshots the store into a fresh sibling root under the same allowed
     /// parent. Holds the maintenance write lock so no mutation, projection,
     /// or recovery runs while the database (via `VACUUM INTO`), marker,

@@ -67,6 +67,12 @@ pub struct McpServer {
     /// this comes from a validated token at the transport edge; in dev the
     /// bootstrap principal has all capabilities.
     principal: auth::AuthPrincipal,
+    /// v2 access principal (P0.1): who is calling, with scopes and spaces.
+    /// Owner by default (stdio, unauthenticated loopback HTTP, legacy
+    /// `BRAIN_MCP_TOKENS`); replaced per HTTP request by
+    /// [`McpServer::for_request`] when the `/mcp` auth middleware resolved a
+    /// registry token.
+    access: Arc<crate::access::AccessPrincipal>,
     /// Ingest limits (Task F2.3). `None` disables enforcement (legacy
     /// behavior — used by tests that pre-date the limit wiring and by any
     /// caller that builds an `McpServer` directly without going through
@@ -108,6 +114,9 @@ impl McpServer {
             semantic_store: None,
             ai_provider: None,
             principal: owner_principal(),
+            access: Arc::new(crate::access::AccessPrincipal::owner(
+                crate::access::DEFAULT_SPACE,
+            )),
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
             extraction_max_tokens: crate::extraction::DEFAULT_EXTRACTION_MAX_TOKENS,
@@ -129,6 +138,9 @@ impl McpServer {
             auth_policy: Some(policy),
             semantic_store: None,
             ai_provider: None,
+            access: Arc::new(crate::access::AccessPrincipal::owner(
+                crate::access::DEFAULT_SPACE,
+            )),
             principal,
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
@@ -148,6 +160,41 @@ impl McpServer {
         self.auth_policy = Some(policy);
         self.principal = principal;
         self
+    }
+
+    /// The v2 access principal for this server instance (see the `access`
+    /// field). Handlers use it for space and scope decisions.
+    pub fn access(&self) -> &crate::access::AccessPrincipal {
+        &self.access
+    }
+
+    /// Replace the caller identity with a resolved v2 principal (chainable).
+    /// A non-owner principal always gets the auth gate switched on, even on
+    /// a server built without one, so a scoped token can never run with
+    /// owner-level dispatch.
+    pub fn with_access_principal(mut self, access: crate::access::AccessPrincipal) -> Self {
+        self.principal = access.auth_principal();
+        if access.kind != crate::access::PrincipalKind::Owner && self.auth_policy.is_none() {
+            self.auth_policy = Some(auth::AuthPolicy::default());
+        }
+        self.access = Arc::new(access);
+        self
+    }
+
+    /// The per-request view of this server (v2 P0.1). rmcp's Streamable HTTP
+    /// transport puts the HTTP request parts into the request context; when
+    /// the `/mcp` auth middleware attached a [`crate::access::RequestPrincipal`]
+    /// there, the returned clone acts as that principal. Without one (stdio,
+    /// unauthenticated loopback) the clone is unchanged (owner).
+    pub fn for_request(&self, extensions: &rmcp::model::Extensions) -> Self {
+        let resolved = extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<crate::access::RequestPrincipal>())
+            .map(|rp| rp.0.as_ref().clone());
+        match resolved {
+            Some(access) => self.clone().with_access_principal(access),
+            None => self.clone(),
+        }
     }
 
     /// The dispatch-time auth gate. Returns `Err(message)` when the current
@@ -212,6 +259,13 @@ impl McpServer {
                 }
             })
             .collect();
+        // Registry tokens: the registry is the source of truth, so the
+        // store-layer grant follows it exactly (grant AND revoke).
+        if self.access.kind == crate::access::PrincipalKind::Token {
+            return store
+                .sync_client_capabilities(&self.principal.id, &capabilities)
+                .map_err(|e| format!("{e}"));
+        }
         store
             .register_client_scoped(&self.principal.id, &capabilities)
             .map_err(|e| format!("{e}"))
@@ -353,6 +407,9 @@ impl McpServer {
             semantic_store: None,
             ai_provider: None,
             principal: owner_principal(),
+            access: Arc::new(crate::access::AccessPrincipal::owner(
+                crate::access::DEFAULT_SPACE,
+            )),
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
             extraction_max_tokens: crate::extraction::DEFAULT_EXTRACTION_MAX_TOKENS,
@@ -460,7 +517,8 @@ impl ServerHandler for McpServer {
     ) -> impl Future<Output = Result<CallToolResult, McpError>> + Send + '_ {
         let args = request.arguments.unwrap_or_default();
         let name = request.name.to_string();
-        let server = self.clone();
+        // v2 P0.1: act as whoever this HTTP request authenticated as.
+        let server = self.for_request(&context.extensions);
 
         // Task B3: enforce auth policy before dispatch (inside async block
         // so both paths return the same Future type).

@@ -2,6 +2,8 @@
 //! MCP and ACP transports. The CLI is the primary interface; this crate also
 //! exposes the engine internals for embedding or testing.
 
+/// v2 access control: per-token registry with scopes and spaces.
+pub mod access;
 /// ACP (Agent Client Protocol) transport and session handling.
 pub mod acp;
 /// Console HTTP JSON API (Phase E Task E0.2) — browser-facing `/api/v1/*`

@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 // Reuse the audited constant-time compare from src/api.rs (login path).
 // Adding a new dep (`subtle`) for one compare would be needless scope.
+use crate::access::{AccessPrincipal, AccessRegistry, RequestPrincipal};
 use crate::api::constant_time_eq;
 
 /// Build the axum middleware layer. The token list is captured by reference
@@ -96,6 +97,119 @@ async fn require_bearer(
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(next.run(req).await)
+}
+
+/// Everything the v2 `/mcp` edge needs to authenticate a request (P0.1).
+///
+/// - `legacy_tokens`: plain `BRAIN_MCP_TOKENS` entries. A match resolves to
+///   the owner principal (admin, every space) — unchanged v1 behaviour.
+/// - `registry`: the per-token registry (scopes + spaces). A match resolves
+///   to that token's scoped principal.
+///
+/// The middleware inserts a [`RequestPrincipal`] into the request extensions
+/// on success; the MCP server picks it up per request.
+#[derive(Clone, Debug, Default)]
+pub struct McpAuth {
+    /// Legacy plain tokens (owner).
+    pub legacy_tokens: Vec<String>,
+    /// Token registry, if configured.
+    pub registry: Option<AccessRegistry>,
+    /// Default space used for the owner principal.
+    pub default_space: String,
+}
+
+impl McpAuth {
+    /// True when at least one way to authenticate is configured.
+    pub fn is_configured(&self) -> bool {
+        !self.legacy_tokens.is_empty()
+            || self
+                .registry
+                .as_ref()
+                .is_some_and(|r| r.enabled_count() > 0)
+    }
+
+    /// Resolve a presented bearer token to a principal. Checks every legacy
+    /// token and every registry entry (no early exit across sources) so the
+    /// response time does not reveal which source matched.
+    pub fn resolve_bearer(&self, presented: &str) -> Option<AccessPrincipal> {
+        let mut legacy_match = false;
+        for token in &self.legacy_tokens {
+            if constant_time_eq(token.as_bytes(), presented.as_bytes()) {
+                legacy_match = true;
+            }
+        }
+        let registry_match = self
+            .registry
+            .as_ref()
+            .and_then(|r| r.resolve_bearer(presented));
+        if legacy_match {
+            return Some(AccessPrincipal::owner(self.owner_default_space()));
+        }
+        registry_match
+    }
+
+    fn owner_default_space(&self) -> &str {
+        if self.default_space.is_empty() {
+            crate::access::DEFAULT_SPACE
+        } else {
+            &self.default_space
+        }
+    }
+}
+
+/// v2 middleware layer: like [`layer`] but resolves the caller to a scoped
+/// principal (legacy token → owner, registry token → its scopes/spaces) and
+/// attaches it to the request as a [`RequestPrincipal`] extension.
+#[allow(clippy::type_complexity)]
+pub fn layer_with(
+    auth: Arc<McpAuth>,
+) -> axum::middleware::FromFnLayer<
+    fn(
+        State<Arc<McpAuth>>,
+        Request,
+        Next,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>>,
+    Arc<McpAuth>,
+    (State<Arc<McpAuth>>, Request),
+> {
+    fn shim(
+        state: State<Arc<McpAuth>>,
+        req: Request,
+        next: Next,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+        Box::pin(require_principal(state, req, next))
+    }
+    axum::middleware::from_fn_with_state(auth, shim)
+}
+
+/// 401 with `WWW-Authenticate: Bearer` (RFC 6750 §3) so MCP clients know
+/// which scheme to use.
+pub(crate) fn unauthorized() -> Response {
+    use axum::response::IntoResponse;
+    (
+        StatusCode::UNAUTHORIZED,
+        [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+    )
+        .into_response()
+}
+
+async fn require_principal(
+    State(auth): State<Arc<McpAuth>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let Some(provided) = extract_bearer(req.headers()) else {
+        tracing::warn!("mcp auth: missing or malformed Authorization header");
+        return unauthorized();
+    };
+    let Some(principal) = auth.resolve_bearer(provided) else {
+        tracing::warn!("mcp auth: token mismatch");
+        return unauthorized();
+    };
+    tracing::debug!(principal = %principal.name, "mcp auth: authenticated");
+    req.extensions_mut()
+        .insert(RequestPrincipal(Arc::new(principal)));
+    next.run(req).await
 }
 
 /// Extract the bearer token from the `Authorization` header.

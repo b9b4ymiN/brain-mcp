@@ -238,6 +238,41 @@ pub enum Commands {
         #[command(subcommand)]
         action: RecoveryAction,
     },
+    /// MCP access tokens for the v2 token registry (scopes + spaces).
+    Token {
+        /// The token subcommand.
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+}
+
+/// Subcommands for `llm-wiki token` (v2 P0.1).
+#[derive(Subcommand)]
+pub enum TokenAction {
+    /// Generate a new random token. Prints the token ONCE (give it to the
+    /// client) and a `[[tokens]]` block with only its SHA-256 hash to paste
+    /// into the access file. The token itself is never written anywhere.
+    New {
+        /// Client name, e.g. `claude-code` (a-z, 0-9, '-', '_').
+        #[arg(long)]
+        name: String,
+        /// Comma-separated scopes: read, propose, confirm, admin.
+        #[arg(long, default_value = "read,propose")]
+        scopes: String,
+        /// Comma-separated spaces, or `*` for all.
+        #[arg(long, default_value = "personal")]
+        spaces: String,
+    },
+    /// Print the SHA-256 of an existing token read from stdin (one line), to
+    /// move a legacy `BRAIN_MCP_TOKENS` entry into the registry without
+    /// re-issuing it.
+    Hash,
+    /// Validate an access file and list its tokens (names, scopes, spaces —
+    /// never hashes).
+    Check {
+        /// Path to the access file.
+        path: std::path::PathBuf,
+    },
 }
 
 /// Subcommands for `llm-wiki recovery` (Phase F3.1 + F3.2).
