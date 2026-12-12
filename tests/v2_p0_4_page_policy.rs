@@ -559,3 +559,40 @@ async fn proposer_cannot_reject_own_page_proposal_but_admin_can() {
         .unwrap();
     assert_eq!(r["status"], "rejected");
 }
+
+#[tokio::test]
+async fn auto_write_keeps_the_file_mode_in_tree_and_index() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    let repo = h.root().join("personal");
+    let uri = "wiki://personal/concepts/script-note";
+    let r = h
+        .call(N8N, "brain_propose", json!({"uri": uri, "content": page("S", "concept", "v1")}))
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "written", "{r}");
+    let file = repo.join("wiki/concepts/script-note.md");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(&repo, &["add", "wiki/concepts/script-note.md"]);
+    git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "chmod"]);
+    let r = h
+        .call(N8N, "brain_propose", json!({"uri": uri, "content": page("S", "concept", "v2")}))
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "written", "{r}");
+    let tree = git(&repo, &["ls-tree", "HEAD", "wiki/concepts/script-note.md"]);
+    assert!(tree.starts_with("100755"), "{tree}");
+    let status = git(&repo, &["status", "--porcelain", "wiki/concepts/script-note.md"]);
+    assert!(status.is_empty(), "index and HEAD disagree: {status}");
+}
+
+#[test]
+fn slug_rejects_traversal_variants() {
+    use llm_wiki::slug::Slug;
+    for bad in ["..", "a/..", "./a", "a/./b", "a/.. /b", "a/... /b", "a/.../b", "C:/Windows/x", "a/b:c"] {
+        assert!(Slug::try_from(bad).is_err(), "{bad} must be rejected");
+    }
+    for ok in ["concepts/moe", ".obsidian/notes", "v1.2/notes", "a/b.c-d/e"] {
+        assert!(Slug::try_from(ok).is_ok(), "{ok} must stay valid");
+    }
+}

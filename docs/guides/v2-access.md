@@ -133,7 +133,8 @@ Claims: `brain_propose {operation_id, subject, predicate, value,
 utterance}` always creates a proposal. The claim kind defaults to
 `agent_reported` with confidence 0.7 (the utterance is kept as evidence;
 the store still records its provenance as `user_assertion`, and the
-proposing token as `proposed_by`).
+proposing token as `proposed_by`). Only an admin may set `claim_kind:
+"user_assertion"` there.
 
 Approving: `brain_confirm {}` lists proposals waiting in your spaces (page
 proposals include their content, first 8,000 characters);
@@ -141,7 +142,8 @@ proposals include their content, first 8,000 characters);
 token cannot approve or reject its own proposal (only an admin may), and
 needs the proposal's space. A page proposal is refused if the page
 changed after it was proposed. v2 page writes (approve and auto-pass)
-are serialised inside one server process. The Console API has the same for pages:
+are serialised inside one server process; run one HTTP server per state
+directory (the page inbox lives there). The Console API has the same for pages:
 `GET /api/v1/pages/inbox`, `GET /api/v1/pages/audit`,
 `POST /api/v1/pages/inbox/{id}/approve|reject`.
 

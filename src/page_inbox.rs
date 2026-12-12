@@ -163,7 +163,8 @@ impl PageInbox {
         )?;
         // A crash between claiming a proposal and recording the decision
         // leaves it `applying`. Put it back to `proposed`: if the write did
-        // land, the base-sha check refuses a second approval.
+        // land, the base-sha check refuses a second approval. (One server
+        // process owns a state directory; see docs/guides/v2-access.md.)
         conn.execute(
             "UPDATE page_proposals SET status='proposed' WHERE status='applying'",
             [],
@@ -526,11 +527,25 @@ pub fn approve_page(
     let _apply = inbox.apply_lock.lock();
     inbox.claim_for_apply(&p.proposal_id)?;
     let result = apply_claimed(manager, inbox, &p, approver);
-    if result.is_err() {
+    if let Err(e) = &result
+        && e.downcast_ref::<AppliedUnrecorded>().is_none()
+    {
         inbox.release_claim(&p.proposal_id);
     }
     result
 }
+
+/// The page write landed but the inbox could not record the approval.
+#[derive(Debug)]
+struct AppliedUnrecorded(String);
+
+impl std::fmt::Display for AppliedUnrecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AppliedUnrecorded {}
 
 fn apply_claimed(
     manager: &WikiEngine,
@@ -562,7 +577,22 @@ fn apply_claimed(
         )?
     };
     let commit = result.commit_sha.filter(|s| !s.is_empty());
-    inbox.decide(p, "approved", &approver.label, commit.as_deref())?;
+    // The page is written now. If recording the decision fails, try once
+    // more, then keep the row `applying` (never back to `proposed`, so it
+    // cannot be rejected or re-applied while the write is live).
+    if let Err(first) = inbox.decide(p, "approved", &approver.label, commit.as_deref()) {
+        if inbox
+            .decide(p, "approved", &approver.label, commit.as_deref())
+            .is_err()
+        {
+            return Err(AppliedUnrecorded(format!(
+                "page {} was written (commit {}) but recording the approval failed: {first}",
+                p.uri,
+                commit.as_deref().unwrap_or("none")
+            ))
+            .into());
+        }
+    }
     Ok(serde_json::json!({
         "status": "approved",
         "proposal_id": p.proposal_id,

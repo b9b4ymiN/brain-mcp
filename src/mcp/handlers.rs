@@ -1461,6 +1461,16 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
     // claim backed by that text as evidence, which another token can
     // confirm. Without it, an inference that needs evidence ids.
     if args.contains_key("utterance") {
+        // Only an admin may record a claim as the user's own words.
+        if arg_str(args, "claim_kind").as_deref() == Some("user_assertion")
+            && !server.access().is_admin()
+        {
+            return Err(
+                "claim_kind 'user_assertion' is reserved for the user's own words (admin only); \
+                 leave claim_kind out (defaults to 'agent_reported')"
+                    .to_owned(),
+            );
+        }
         return capture_claim(server, args, AGENT_CLAIM_KIND, AGENT_CLAIM_CONFIDENCE);
     }
     let Some(store) = &server.semantic_store else {

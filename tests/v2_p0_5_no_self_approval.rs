@@ -254,3 +254,18 @@ async fn agent_claims_are_marked_agent_reported_not_user_assertion() {
     assert_eq!(claim["kind"], "agent_reported", "{got}");
     assert_eq!(claim["confidence"], 0.7, "{got}");
 }
+
+#[tokio::test]
+async fn agent_cannot_label_its_claim_as_the_users_own_words() {
+    let h = harness();
+    let err = h
+        .call(
+            N8N,
+            "brain_propose",
+            json!({"operation_id": "n8n-ua", "utterance": "x", "subject": "S", "predicate": "p",
+                   "value": "v", "space": "personal", "claim_kind": "user_assertion"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("reserved"), "{err}");
+}

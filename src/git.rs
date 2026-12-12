@@ -69,25 +69,14 @@ pub fn commit_only_paths(repo_root: &Path, paths: &[&Path], message: &str) -> Re
         for path in paths {
             let rel = path.strip_prefix(repo_root).unwrap_or(path);
             if path.exists() {
-                let bytes = std::fs::read(path)?;
-                let blob = repo.blob(&bytes)?;
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let entry = git2::IndexEntry {
-                    ctime: git2::IndexTime::new(0, 0),
-                    mtime: git2::IndexTime::new(0, 0),
-                    dev: 0,
-                    ino: 0,
-                    mode: 0o100644,
-                    uid: 0,
-                    gid: 0,
-                    file_size: bytes.len() as u32,
-                    id: blob,
-                    flags: (rel_str.len().min(0xfff)) as u16,
-                    flags_extended: 0,
-                    path: rel_str.into_bytes(),
-                };
-                tree_index.add(&entry)?;
+                // Stage through the real index first (working-tree mode and
+                // filters), then copy that exact entry into the commit tree,
+                // so the tree and the index agree on blob id and mode.
                 index.add_path(rel)?;
+                let entry = index
+                    .get_path(rel, 0)
+                    .ok_or_else(|| anyhow::anyhow!("staged entry missing for {}", rel.display()))?;
+                tree_index.add(&entry)?;
             } else {
                 let _ = tree_index.remove_path(rel);
                 let _ = index.remove_path(rel);
