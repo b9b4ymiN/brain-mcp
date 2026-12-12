@@ -3,9 +3,12 @@
 DEBUG_BIN := ./target/debug/llm-wiki
 REL_BIN   := ./target/release/llm-wiki
 
-.PHONY: build build-release validate-py validate-py-engine validate-py-acp validate-py-mcp pre-release
+.PHONY: thai-eval build build-release validate-py validate-py-engine validate-py-acp validate-py-mcp pre-release
 
 # ── Build ──────────────────────────────────────────────────────────────────────
+
+thai-eval:
+	cargo test --locked --test v2_p1_1_thai_eval -- --include-ignored --nocapture --test-threads=1
 
 build:
 	cargo build
