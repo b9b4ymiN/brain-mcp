@@ -93,13 +93,22 @@ store** (brain_* tools are disabled until it is upgraded), so upgrade
 before starting the new binary:
 
 1. Stop the server.
-2. Copy the store directory **next to the original** (same parent
-   directory; the store marker pins its parent, so a copy elsewhere is
-   refused), point a scratch config at the copy, and run
-   `llm-wiki recovery upgrade --dry-run`, then `llm-wiki recovery upgrade`.
-3. Check the copy: `llm-wiki recovery upgrade` reports the new version,
-   and the claim count in `brain_status` matches the old one.
-4. Run the same upgrade on the real store. `--rollback` reverses it.
+2. Back up the store directory inside the same parent directory (the
+   store marker pins its parent):
+   `cp -a <state>/semantic-store <state>/semantic-store.v5-backup`
+3. `llm-wiki --config <config.toml> recovery upgrade --dry-run` prints the
+   plan (`v5 → v6`, one reversible step). Then run it without `--dry-run`.
+4. Start the server and check `brain_status`: `schema_version` 6 and the
+   same `active_claims` as before.
+5. To undo: stop the server and run
+   `llm-wiki --config <config.toml> recovery upgrade --rollback`
+   (defaults: from the current version back one step), or put the backup
+   directory back in place.
+
+Tested on a scratch v5 store made by the old binary: upgrade, rollback and
+upgrade again kept every row (events, claims, proposals, search index).
+`--rollback` failed from the CLI before this series (it always planned
+the upgrade direction); patch 8 fixes that.
 
 ## 4. Page writes and approvals (P0.4, P0.5)
 

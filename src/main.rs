@@ -1176,9 +1176,20 @@ fn main() -> Result<()> {
                     &semantic_root,
                     llm_wiki::semantic::SemanticConfig::enabled_for(&state_dir),
                 )?;
-                let from_version = from.unwrap_or_else(|| store.schema_version());
-                let to_version = to.unwrap_or(llm_wiki::semantic::CURRENT_DISK_SCHEMA_VERSION);
-                let plan = store.plan_schema_upgrade(from_version, to_version)?;
+                let (from_version, to_version, plan) = if rollback {
+                    // Rollback: the store is at `to` (default: its current
+                    // version) and goes back to `from` (default: to - 1).
+                    let to_version = to.unwrap_or_else(|| store.schema_version());
+                    let from_version = from.unwrap_or(to_version.saturating_sub(1));
+                    let plan = store.plan_schema_rollback(from_version, to_version)?;
+                    (from_version, to_version, plan)
+                } else {
+                    let from_version = from.unwrap_or_else(|| store.schema_version());
+                    let to_version =
+                        to.unwrap_or(llm_wiki::semantic::CURRENT_DISK_SCHEMA_VERSION);
+                    let plan = store.plan_schema_upgrade(from_version, to_version)?;
+                    (from_version, to_version, plan)
+                };
                 if is_json(&format) {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                 } else {

@@ -2282,6 +2282,38 @@ impl SemanticStore {
                 self.marker.schema_version
             )));
         }
+        Self::schema_plan_for(from, to)
+    }
+
+    /// Plan the reversal of an applied `from → to` upgrade: the store must
+    /// be at `to` now (checked against the on-disk marker, which
+    /// `execute_schema_upgrade` rewrites). Feed the result to
+    /// [`Self::rollback_schema_upgrade`]. Used by
+    /// `llm-wiki recovery upgrade --rollback`, which could not plan a
+    /// rollback before because [`Self::plan_schema_upgrade`] insists the
+    /// store is at `from`.
+    pub fn plan_schema_rollback(
+        &self,
+        from: u8,
+        to: u8,
+    ) -> Result<crate::recovery::SchemaUpgradePlan> {
+        if !schema_upgrade_path_exists(from, to) {
+            return Err(SemanticError::CorruptLedger(format!(
+                "unsupported schema upgrade path: {from} → {to} (supported paths: 2→3, 3→4, 4→5, 5→6)"
+            )));
+        }
+        let live = read_marker(&self.root)
+            .map(|m| m.schema_version)
+            .unwrap_or(self.marker.schema_version);
+        if live != to {
+            return Err(SemanticError::CorruptLedger(format!(
+                "rollback of {from} → {to} needs the store at schema_version {to}, but it is at {live}"
+            )));
+        }
+        Self::schema_plan_for(from, to)
+    }
+
+    fn schema_plan_for(from: u8, to: u8) -> Result<crate::recovery::SchemaUpgradePlan> {
         Ok(crate::recovery::SchemaUpgradePlan {
             steps: match (from, to) {
                 (2, 3) => vec![crate::recovery::UpgradeStep {

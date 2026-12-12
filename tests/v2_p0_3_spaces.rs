@@ -252,14 +252,13 @@ fn migration_on_a_copy_keeps_every_row_and_gives_each_a_space() {
             .unwrap();
     let plan = store.plan_schema_upgrade(5, 6).err();
     assert!(plan.is_some(), "planning 5→6 on a v6 store must be refused");
-    let plan = llm_wiki::recovery::SchemaUpgradePlan {
-        steps: vec![llm_wiki::recovery::UpgradeStep {
-            description: "v2 spaces".to_owned(),
-            reversible: true,
-        }],
-        from_version: 5,
-        to_version: 6,
-    };
+    // `recovery upgrade --rollback` plans through plan_schema_rollback,
+    // which needs the store to be at the plan's `to` version.
+    let wrong = store.plan_schema_rollback(4, 5).err();
+    assert!(wrong.is_some(), "rollback 4→5 on a v6 store must be refused");
+    let plan = store.plan_schema_rollback(5, 6).expect("rollback plan");
+    assert_eq!((plan.from_version, plan.to_version), (5, 6));
+    assert!(plan.steps.iter().all(|s| s.reversible));
     store.rollback_schema_upgrade(&plan).expect("rollback");
     drop(store);
     assert_eq!(marker_version(&copy_root), 5);

@@ -330,15 +330,13 @@ pub enum RecoveryAction {
         #[arg(long)]
         format: Option<String>,
     },
-    /// Plan, execute, or roll back a schema upgrade (Task F3.3). Today the
-    /// only supported migration is `2 → 3`, a noop placeholder that proves
-    /// the upgrade-path infrastructure end-to-end (transactional step
-    /// execution + atomic marker rewrite + reversible rollback).
+    /// Plan, execute, or roll back a schema upgrade of the semantic store
+    /// (Task F3.3). Supported paths: 2→3, 3→4, 4→5, 5→6 (v2 spaces).
     ///
     /// Default behaviour: plan + execute the upgrade in one shot. Use
     /// `--dry-run` to print the plan without touching disk; use `--rollback`
-    /// to reverse a previously-applied plan (rewinds the marker + DB meta
-    /// row back to `--from`).
+    /// to reverse an applied upgrade (store at `--to`, default its current
+    /// version; goes back to `--from`, default one version lower).
     Upgrade {
         /// Schema version to upgrade FROM. Defaults to the live marker's
         /// `schema_version` (the only sensible value — planning against a
