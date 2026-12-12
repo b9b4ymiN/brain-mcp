@@ -106,7 +106,7 @@ async fn legacy_bearer_token_still_works_as_admin() {
     let h = harness();
     // Every tool is visible to the legacy (owner) token.
     let names = h.tool_names(OWNER_LEGACY).await;
-    assert_eq!(names.len(), 39, "{names:?}");
+    assert_eq!(names.len(), llm_wiki::mcp::tools::tool_list().len(), "{names:?}");
     // And it may confirm: the call reaches the handler (missing proposal),
     // it is not refused at the gate.
     let err = h

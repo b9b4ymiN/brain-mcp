@@ -89,7 +89,7 @@ fn annotations_for(name: &str) -> ToolAnnotations {
         | "wiki_graph" | "wiki_resolve" | "wiki_lint" | "wiki_suggest" | "profile_get"
         | "semantic_search" | "semantic_get" | "procedural_find" | "procedural_get"
         | "graph_neighbors" | "audit_history" | "wiki_index_status" | "brain_status"
-        | "brain_search" | "brain_get" => read_only(),
+        | "brain_search" | "brain_get" | "brain_recall" => read_only(),
         // brain_* mutations (Phase C C2 / Phase D D2/D3)
         "brain_capture"
         | "brain_confirm"
@@ -431,7 +431,8 @@ pub fn tool_list() -> Vec<Tool> {
             schema(
                 json!({
                     "section": opt_str("Profile section: rules | identity | style | stack | constraints"),
-                    "wiki": opt_str("Target wiki name"),
+                    "space": opt_str("Space to read (default: the token's default space)"),
+                    "wiki": opt_str("Target wiki name (admin; agents use space)"),
                 }),
                 &[],
             ),
@@ -561,14 +562,27 @@ pub fn tool_list() -> Vec<Tool> {
             ),
         ),
         Tool::new(
-            "brain_get",
-            "Read claims for a subject from the semantic brain",
+            "brain_recall",
+            "Search everything you may read in one call: wiki pages and confirmed claims across your spaces, merged by rank. Start here.",
             schema(
                 json!({
-                    "subject": str_prop("Subject to look up"),
-                    "domain": opt_str("Filter by domain"),
+                    "query": str_prop("What to look for"),
+                    "spaces": {"type": "array", "items": {"type": "string"}, "description": "Limit to these spaces (default: every space you may read)"},
+                    "top_k": opt_int("Max results (default 10, max 50)"),
                 }),
-                &["subject"],
+                &["query"],
+            ),
+        ),
+        Tool::new(
+            "brain_get",
+            "Read one thing: the confirmed claims for a subject, or a wiki page by uri",
+            schema(
+                json!({
+                    "subject": opt_str("Subject whose confirmed claims to read"),
+                    "uri": opt_str("Page to read, e.g. wiki://personal/concepts/x"),
+                    "domain": opt_str("Filter claims by domain"),
+                }),
+                &[],
             ),
         ),
         // brain_* mutation tools (Phase C Task C2)
@@ -625,13 +639,13 @@ pub fn tool_list() -> Vec<Tool> {
                     "predicate": str_prop("Claim predicate"),
                     "value": str_prop("Claim value"),
                     "domain": opt_str("Optional domain tag (e.g. stocks, projects). Entity Identity Reform: domain is a categorization tag, not part of entity identity."),
-                    "method": str_prop("Inference method (e.g. llm_extraction)"),
+                    "method": opt_str("Inference method (e.g. llm_extraction). Default: agent"),
                     "model": opt_str("Model name/id used for the inference"),
                     "prompt_version": opt_str("Prompt version identifier"),
                     "claim_kind": opt_str("Claim kind (default: inference)"),
                     "evidence_capture_operation_ids": opt_str("Comma-separated capture operation ids backing this inference (omit for an unsupported/no-evidence proposal)"),
                 }),
-                &["operation_id", "subject", "predicate", "value", "method"],
+                &["operation_id", "subject", "predicate", "value"],
             ),
         ),
     ];
@@ -686,6 +700,7 @@ pub fn call(server: &McpServer, name: &str, args: &Map<String, Value>) -> ToolRe
         // brain_* semantic tools (Phase C)
         "brain_status" => handlers::handle_brain_status(server, args),
         "brain_search" => handlers::handle_brain_search(server, args),
+        "brain_recall" => super::v2::handle_brain_recall(server, args),
         "brain_get" => handlers::handle_brain_get(server, args),
         "brain_capture" => handlers::handle_brain_capture(server, args),
         "brain_confirm" => handlers::handle_brain_confirm(server, args),

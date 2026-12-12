@@ -149,7 +149,7 @@ fn default_capability_for(name: &str) -> Capability {
         | "wiki_graph" | "wiki_resolve" | "wiki_lint" | "wiki_suggest" | "profile_get"
         | "semantic_search" | "semantic_get" | "procedural_find" | "procedural_get"
         | "graph_neighbors" | "audit_history" | "wiki_index_status" | "brain_status"
-        | "brain_search" | "brain_get" => Capability::Read,
+        | "brain_search" | "brain_get" | "brain_recall" => Capability::Read,
         // brain_* mutations (Phase C C2)
         "brain_capture" => Capability::Capture,
         "brain_confirm" | "brain_supersede" => Capability::Confirm,

@@ -233,6 +233,11 @@ async fn serve_http(
     // compat (no auth). Nothing configured + non-loopback bind = fail-closed
     // (resolve_mcp_auth already errored).
     let mcp_auth = Arc::new(serve_cfg.resolve_mcp_auth()?);
+    // v2: the registry's space ↔ wiki map drives space checks in tools.
+    let server = match &mcp_auth.registry {
+        Some(registry) => server.with_space_map(registry.space_map().clone()),
+        None => server,
+    };
     if let Some(registry) = &mcp_auth.registry {
         tracing::info!(
             tokens = registry.enabled_count(),

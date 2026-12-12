@@ -1,0 +1,381 @@
+//! v2 agent surface (design v2 P0.2): per-token tool filtering, space-aware
+//! argument handling for the agent tools, and the single read tool
+//! `brain_recall`.
+//!
+//! An admin principal (the owner, a legacy `BRAIN_MCP_TOKENS` token, or a
+//! registry token with the `admin` scope) sees every tool. Any other
+//! registry token sees only the agent tools its scopes allow:
+//!
+//! | tool                  | scope   |
+//! |-----------------------|---------|
+//! | `brain_recall`        | read    |
+//! | `brain_get`           | read    |
+//! | `profile_get`         | read    |
+//! | `brain_status`        | read    |
+//! | `brain_propose`       | propose |
+//! | `brain_ingest_source` | propose |
+//! | `brain_confirm`       | confirm |
+//!
+//! so a `read,propose` token gets 6 tools and `read,propose,confirm` gets 7.
+//! A hidden tool is refused at `tools/call` exactly as if it did not exist.
+
+use std::collections::BTreeMap;
+
+use rmcp::model::Tool;
+use serde_json::{Map, Value};
+
+use super::McpServer;
+use super::helpers::{ToolHandlerResult, arg_str, arg_str_req, arg_usize, ok_text};
+use crate::access::{AccessPrincipal, Scope};
+
+/// The agent tool set and the scope each needs.
+pub const AGENT_TOOLS: &[(&str, Scope)] = &[
+    ("brain_recall", Scope::Read),
+    ("brain_get", Scope::Read),
+    ("profile_get", Scope::Read),
+    ("brain_status", Scope::Read),
+    ("brain_propose", Scope::Propose),
+    ("brain_ingest_source", Scope::Propose),
+    ("brain_confirm", Scope::Confirm),
+];
+
+/// True if `access` may see (and call) tool `name`.
+pub fn tool_visible(access: &AccessPrincipal, name: &str) -> bool {
+    if access.is_admin() {
+        return true;
+    }
+    AGENT_TOOLS
+        .iter()
+        .any(|(tool, scope)| *tool == name && access.has_scope(*scope))
+}
+
+/// Filter a full tool list down to what `access` may see.
+pub fn filter_tools(access: &AccessPrincipal, tools: Vec<Tool>) -> Vec<Tool> {
+    tools
+        .into_iter()
+        .filter(|t| tool_visible(access, &t.name))
+        .collect()
+}
+
+// ── Spaces on McpServer ───────────────────────────────────────────────────────
+
+impl McpServer {
+    /// Registered wiki names (sorted) and the global default wiki.
+    pub fn wiki_names(&self) -> (Vec<String>, String) {
+        let engine = self.engine();
+        let mut names: Vec<String> = engine.spaces.keys().cloned().collect();
+        names.sort();
+        (names, engine.default_wiki_name().to_owned())
+    }
+
+    /// The space a wiki's pages belong to.
+    pub fn space_of_wiki(&self, wiki: &str) -> String {
+        let (wikis, default_wiki) = self.wiki_names();
+        self.space_map().space_for_wiki(wiki, &wikis, &default_wiki)
+    }
+
+    /// The wiki holding a space's pages, if any.
+    pub fn wiki_of_space(&self, space: &str) -> Option<String> {
+        let (wikis, default_wiki) = self.wiki_names();
+        self.space_map()
+            .wiki_for_space(space, &wikis, &default_wiki)
+    }
+
+    /// Spaces the caller may read that currently exist (have a wiki or are
+    /// the default space).
+    pub fn readable_spaces(&self) -> Vec<String> {
+        let (wikis, default_wiki) = self.wiki_names();
+        let mut known = self.space_map().known_spaces(&wikis, &default_wiki);
+        let default_space = self.space_map().default_space().to_owned();
+        if !known.contains(&default_space) {
+            known.push(default_space);
+            known.sort();
+        }
+        known
+            .into_iter()
+            .filter(|s| self.access().can_use_space(s))
+            .collect()
+    }
+
+    /// `Ok` when the caller holds `space`.
+    pub fn require_space(&self, space: &str) -> Result<(), String> {
+        if self.access().can_use_space(space) {
+            Ok(())
+        } else {
+            Err(format!(
+                "space '{space}' is not granted to token '{}'",
+                self.access().name
+            ))
+        }
+    }
+
+    /// The space of a tool call: explicit `space` arg, else the space of an
+    /// explicit `wiki` arg, else the caller's default space.
+    pub fn target_space(&self, args: &Map<String, Value>) -> String {
+        if let Some(space) = arg_str(args, "space") {
+            return space;
+        }
+        if let Some(wiki) = arg_str(args, "wiki") {
+            return self.space_of_wiki(&wiki);
+        }
+        self.access().default_space.clone()
+    }
+}
+
+/// Resolve and enforce spaces on an agent tool's arguments before dispatch.
+///
+/// - `profile_get`, `brain_ingest_source`: the target space (from `space`,
+///   `wiki`, or the token's default) must be granted; `wiki` is set to that
+///   space's wiki so the handler reads/writes the right place.
+/// - `brain_get` with `uri`: the page's wiki must be in a granted space.
+///
+/// Admin principals skip the grant checks but still get `space` → `wiki`
+/// translation.
+pub fn prepare_args(
+    server: &McpServer,
+    name: &str,
+    mut args: Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    match name {
+        "profile_get" | "brain_ingest_source" => {
+            let explicit_wiki = arg_str(&args, "wiki");
+            let space = server.target_space(&args);
+            server.require_space(&space)?;
+            let wiki = match (arg_str(&args, "space"), explicit_wiki) {
+                (None, Some(wiki)) => wiki,
+                _ => server
+                    .wiki_of_space(&space)
+                    .ok_or_else(|| format!("space '{space}' has no wiki"))?,
+            };
+            if arg_str(&args, "space").is_some()
+                && let Some(w) = arg_str(&args, "wiki")
+                && w != wiki
+            {
+                return Err(format!("wiki '{w}' does not belong to space '{space}'"));
+            }
+            args.remove("space");
+            args.insert("wiki".to_owned(), Value::String(wiki));
+        }
+        "brain_get" => {
+            if let Some(uri) = arg_str(&args, "uri") {
+                let wiki = page_wiki(server, &uri, arg_str(&args, "wiki").as_deref())?;
+                server.require_space(&server.space_of_wiki(&wiki))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(args)
+}
+
+/// The wiki a page URI or slug refers to.
+pub fn page_wiki(server: &McpServer, uri: &str, wiki_flag: Option<&str>) -> Result<String, String> {
+    let engine = server.engine();
+    let (entry, _slug) = crate::slug::WikiUri::resolve(uri, wiki_flag, &engine.config)
+        .map_err(|e| format!("{e}"))?;
+    Ok(entry.name)
+}
+
+/// The space a claim belongs to. Claims carry no space before the P0.3
+/// migration; until then every claim belongs to the default space.
+pub fn claim_space(server: &McpServer, _hit: &crate::semantic::ClaimSearchHit) -> String {
+    server.space_map().default_space().to_owned()
+}
+
+// ── brain_recall ──────────────────────────────────────────────────────────────
+
+/// Reciprocal-rank-fusion constant (standard value from Cormack et al.).
+const RRF_K: f64 = 60.0;
+
+/// Requested spaces from `spaces` (array or comma string). `None` = all.
+fn requested_spaces(args: &Map<String, Value>) -> Option<Vec<String>> {
+    match args.get("spaces") {
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_owned()))
+                .filter(|s| !s.is_empty())
+                .collect(),
+        ),
+        Some(Value::String(raw)) => Some(
+            raw.split(',')
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Handle `brain_recall` — one read over pages and confirmed claims in the
+/// spaces the caller may read (v2 P0.2 baseline; P1 replaces the ranking).
+///
+/// Pages: BM25 search in each space's wiki. Claims: FTS5 search over
+/// confirmed claims, kept only when their space is readable. The lists are
+/// merged with reciprocal-rank fusion so neither score scale dominates.
+/// Spaces the caller does not hold are never searched (they contribute
+/// zero results), whether or not they were requested.
+pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    let query = arg_str_req(args, "query")?;
+    if query.trim().is_empty() {
+        return Err("query must not be empty".to_owned());
+    }
+    let top_k = arg_usize(args, "top_k").unwrap_or(10).clamp(1, 50);
+    let readable = server.readable_spaces();
+    let spaces: Vec<String> = match requested_spaces(args) {
+        Some(wanted) => readable
+            .iter()
+            .filter(|s| wanted.contains(s))
+            .cloned()
+            .collect(),
+        None => readable.clone(),
+    };
+
+    // (key, rrf score, item)
+    let mut fused: BTreeMap<String, (f64, Value)> = BTreeMap::new();
+    let mut add = |key: String, rank: usize, item: Value| {
+        let entry = fused.entry(key).or_insert((0.0, item));
+        entry.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
+    };
+
+    for space in &spaces {
+        let Some(wiki) = server.wiki_of_space(space) else {
+            continue;
+        };
+        let engine = server.engine();
+        let result = crate::ops::search(
+            &engine,
+            &wiki,
+            &crate::ops::SearchParams {
+                query: &query,
+                type_filter: None,
+                no_excerpt: false,
+                top_k: Some(top_k),
+                include_sections: false,
+                cross_wiki: false,
+            },
+        );
+        let Ok(result) = result else {
+            continue;
+        };
+        for (rank, page) in result.results.iter().enumerate() {
+            add(
+                format!("page:{}", page.uri),
+                rank,
+                serde_json::json!({
+                    "kind": "page",
+                    "space": space,
+                    "uri": page.uri,
+                    "title": page.title,
+                    "summary": page.summary,
+                    "excerpt": page.excerpt,
+                }),
+            );
+        }
+    }
+
+    if let Some(store) = &server.semantic_store {
+        // Over-fetch so space filtering still leaves up to top_k claims.
+        let hits = store
+            .search_claims(&query, None, top_k * 4)
+            .map_err(|e| format!("{e}"))?;
+        let mut rank = 0usize;
+        for hit in &hits {
+            let space = claim_space(server, hit);
+            if !spaces.contains(&space) {
+                continue;
+            }
+            add(
+                format!("claim:{}", hit.claim_id),
+                rank,
+                serde_json::json!({
+                    "kind": "claim",
+                    "space": space,
+                    "claim_id": hit.claim_id,
+                    "subject": hit.subject,
+                    "predicate": hit.predicate,
+                    "value": hit.value,
+                    "domain": hit.domain,
+                }),
+            );
+            rank += 1;
+            if rank >= top_k {
+                break;
+            }
+        }
+    }
+
+    let mut ranked: Vec<(f64, Value)> = fused.into_values().collect();
+    ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.truncate(top_k);
+    let results: Vec<Value> = ranked
+        .into_iter()
+        .map(|(score, mut item)| {
+            item["score"] = serde_json::json!((score * 1e6).round() / 1e6);
+            item
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "query": query,
+        "spaces": spaces,
+        "count": results.len(),
+        "results": results,
+    });
+    let s = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
+    ok_text(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::{AccessPrincipal, PrincipalKind, SpaceGrant};
+
+    fn token(scopes: &[Scope]) -> AccessPrincipal {
+        AccessPrincipal {
+            name: "t".to_owned(),
+            kind: PrincipalKind::Token,
+            scopes: scopes.iter().copied().collect(),
+            spaces: SpaceGrant::Only(["personal".to_owned()].into_iter().collect()),
+            default_space: "personal".to_owned(),
+        }
+    }
+
+    fn visible(p: &AccessPrincipal) -> Vec<&'static str> {
+        let mut v: Vec<&str> = super::super::tools::tool_list()
+            .iter()
+            .filter(|t| tool_visible(p, &t.name))
+            .map(|t| {
+                AGENT_TOOLS
+                    .iter()
+                    .find(|(n, _)| *n == t.name)
+                    .map(|(n, _)| *n)
+                    .unwrap_or("other")
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn agent_tool_counts_match_design() {
+        assert_eq!(visible(&token(&[Scope::Read, Scope::Propose])).len(), 6);
+        assert_eq!(
+            visible(&token(&[Scope::Read, Scope::Propose, Scope::Confirm])).len(),
+            7
+        );
+        assert_eq!(visible(&token(&[Scope::Read])).len(), 4);
+        let all = super::super::tools::tool_list().len();
+        assert_eq!(visible(&token(&[Scope::Admin])).len(), all);
+        assert_eq!(visible(&AccessPrincipal::owner("personal")).len(), all);
+    }
+
+    #[test]
+    fn every_agent_tool_exists_in_the_tool_list() {
+        let names: Vec<String> = super::super::tools::tool_list()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        for (tool, _) in AGENT_TOOLS {
+            assert!(names.iter().any(|n| n == tool), "missing {tool}");
+        }
+    }
+}

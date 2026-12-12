@@ -13,6 +13,8 @@ pub mod handlers;
 pub mod helpers;
 /// MCP tool definitions and dispatch table.
 pub mod tools;
+/// v2 agent surface: per-token tool filtering, spaces, `brain_recall`.
+pub mod v2;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -73,6 +75,9 @@ pub struct McpServer {
     /// [`McpServer::for_request`] when the `/mcp` auth middleware resolved a
     /// registry token.
     access: Arc<crate::access::AccessPrincipal>,
+    /// Space ↔ wiki map (v2). Defaults to "space = wiki of the same name,
+    /// default space = default wiki"; `serve` attaches the registry's map.
+    space_map: Arc<crate::access::SpaceMap>,
     /// Ingest limits (Task F2.3). `None` disables enforcement (legacy
     /// behavior — used by tests that pre-date the limit wiring and by any
     /// caller that builds an `McpServer` directly without going through
@@ -117,6 +122,7 @@ impl McpServer {
             access: Arc::new(crate::access::AccessPrincipal::owner(
                 crate::access::DEFAULT_SPACE,
             )),
+            space_map: Arc::new(crate::access::SpaceMap::default()),
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
             extraction_max_tokens: crate::extraction::DEFAULT_EXTRACTION_MAX_TOKENS,
@@ -141,6 +147,7 @@ impl McpServer {
             access: Arc::new(crate::access::AccessPrincipal::owner(
                 crate::access::DEFAULT_SPACE,
             )),
+            space_map: Arc::new(crate::access::SpaceMap::default()),
             principal,
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
@@ -166,6 +173,21 @@ impl McpServer {
     /// field). Handlers use it for space and scope decisions.
     pub fn access(&self) -> &crate::access::AccessPrincipal {
         &self.access
+    }
+
+    /// Attach the space ↔ wiki map (chainable). The owner principal's
+    /// default space follows the map's default space.
+    pub fn with_space_map(mut self, map: crate::access::SpaceMap) -> Self {
+        if self.access.kind == crate::access::PrincipalKind::Owner {
+            self.access = Arc::new(crate::access::AccessPrincipal::owner(map.default_space()));
+        }
+        self.space_map = Arc::new(map);
+        self
+    }
+
+    /// The space ↔ wiki map in effect.
+    pub fn space_map(&self) -> &crate::access::SpaceMap {
+        &self.space_map
     }
 
     /// Replace the caller identity with a resolved v2 principal (chainable).
@@ -410,6 +432,7 @@ impl McpServer {
             access: Arc::new(crate::access::AccessPrincipal::owner(
                 crate::access::DEFAULT_SPACE,
             )),
+            space_map: Arc::new(crate::access::SpaceMap::default()),
             ingest_max_source_bytes: default_ingest_max_source_bytes(),
             rate_limiter: None,
             extraction_max_tokens: crate::extraction::DEFAULT_EXTRACTION_MAX_TOKENS,
@@ -501,10 +524,12 @@ impl ServerHandler for McpServer {
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
+        // v2 P0.2: each token sees only the tools its scopes allow.
+        let server = self.for_request(&context.extensions);
         std::future::ready(Ok(ListToolsResult {
-            tools: tools::tool_list(),
+            tools: v2::filter_tools(server.access(), tools::tool_list()),
             next_cursor: None,
             meta: None,
         }))
@@ -523,6 +548,18 @@ impl ServerHandler for McpServer {
         // Task B3: enforce auth policy before dispatch (inside async block
         // so both paths return the same Future type).
         async move {
+            // v2 P0.2: a tool hidden from this token does not exist for it.
+            if !v2::tool_visible(server.access(), &name) {
+                tracing::warn!(
+                    tool = %name,
+                    principal = %server.access().name,
+                    "tool call DENIED: tool not available for this token"
+                );
+                return Err(McpError::invalid_params(
+                    format!("tool '{name}' is not available for this token"),
+                    None,
+                ));
+            }
             // Auth gate: check before dispatch (same method a dispatch-level
             // test drives — Task B3 / F1 fix).
             if let Err(msg) = server.check_capability(&name) {
@@ -551,6 +588,9 @@ impl ServerHandler for McpServer {
             // hardcoded 30 s was too short for `brain_extract` against
             // reasoning models.
             let tool_call_timeout = server.tool_call_timeout();
+            // v2: resolve + enforce spaces on the agent tools' arguments.
+            let args = v2::prepare_args(&server, &name, args)
+                .map_err(|msg| McpError::invalid_params(msg, None))?;
             let blocking = tokio::task::spawn_blocking(move || tools::call(&server, &name, &args));
             let result = match tool_call_timeout {
                 Some(timeout) => tokio::time::timeout(timeout, blocking).await.map_err(|_| {

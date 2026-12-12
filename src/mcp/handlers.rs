@@ -1019,10 +1019,29 @@ pub fn handle_brain_search(server: &McpServer, args: &Map<String, Value>) -> Too
 }
 
 pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    // v2: `uri` reads one page (space already checked by `v2::prepare_args`).
+    if let Some(uri) = arg_str(args, "uri") {
+        let wiki = super::v2::page_wiki(server, &uri, arg_str(args, "wiki").as_deref())?;
+        let space = server.space_of_wiki(&wiki);
+        let engine = server.engine();
+        let read = ops::content_read(&engine, &uri, Some(&wiki), false, false)
+            .map_err(|e| format!("{e}"))?;
+        let ops::ContentReadResult::Page(content) = read else {
+            return Err(format!("{uri} is not a page"));
+        };
+        let payload = serde_json::json!({
+            "uri": uri,
+            "space": space,
+            "content": content,
+        });
+        let s = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
+        return ok_text(s);
+    }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
-    let subject = arg_str_req(args, "subject")?;
+    let subject = arg_str(args, "subject")
+        .ok_or_else(|| "one of subject or uri is required".to_owned())?;
     let domain_filter = arg_str(args, "domain");
 
     let head = store.ledger_head().map_err(|e| format!("{e}"))?;
@@ -1391,7 +1410,8 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
     let value_str = arg_str_req(args, "value")?;
     // Entity Identity Reform: domain is optional.
     let domain = arg_str(args, "domain");
-    let method = arg_str_req(args, "method")?;
+    // v2: agents need not invent a method name.
+    let method = arg_str(args, "method").unwrap_or_else(|| "agent".to_owned());
     let claim_kind = arg_str(args, "claim_kind").unwrap_or_else(|| "inference".to_owned());
     let model = arg_str(args, "model");
     let prompt_version = arg_str(args, "prompt_version");

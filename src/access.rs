@@ -140,15 +140,112 @@ pub struct AccessFile {
     /// Default space (default `personal`).
     #[serde(default)]
     pub default_space: Option<String>,
+    /// Space definitions (optional). A space with no entry here maps to the
+    /// wiki of the same name; the default space also maps to the global
+    /// default wiki when no wiki carries its name.
+    #[serde(default)]
+    pub spaces: Vec<SpaceDef>,
     /// Registered tokens.
     #[serde(default)]
     pub tokens: Vec<TokenEntry>,
+}
+
+/// One `[[spaces]]` entry.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpaceDef {
+    /// Space name (`personal`, `company`, ...).
+    pub name: String,
+    /// Wiki (registered `llm-wiki spaces` name) holding this space's pages.
+    /// Default: the wiki with the same name as the space.
+    #[serde(default)]
+    pub wiki: Option<String>,
+}
+
+/// Space ↔ wiki mapping (v2 P0.2/P0.3). Pages belong to the space of the
+/// wiki they live in — no file moves or renames are needed to adopt spaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceMap {
+    default_space: String,
+    defs: Vec<SpaceDef>,
+}
+
+impl Default for SpaceMap {
+    fn default() -> Self {
+        Self {
+            default_space: DEFAULT_SPACE.to_owned(),
+            defs: Vec::new(),
+        }
+    }
+}
+
+impl SpaceMap {
+    /// Build a map from explicit definitions.
+    pub fn new(default_space: &str, defs: Vec<SpaceDef>) -> Self {
+        Self {
+            default_space: default_space.to_owned(),
+            defs,
+        }
+    }
+
+    /// The default space (existing data with no space belongs here).
+    pub fn default_space(&self) -> &str {
+        &self.default_space
+    }
+
+    /// The wiki that holds `space`'s pages, given the registered wikis and
+    /// the global default wiki. `None` when the space has no wiki.
+    pub fn wiki_for_space(
+        &self,
+        space: &str,
+        wikis: &[String],
+        default_wiki: &str,
+    ) -> Option<String> {
+        if let Some(def) = self.defs.iter().find(|d| d.name == space) {
+            if let Some(wiki) = &def.wiki {
+                return wikis.iter().any(|w| w == wiki).then(|| wiki.clone());
+            }
+        }
+        if wikis.iter().any(|w| w == space) {
+            return Some(space.to_owned());
+        }
+        if space == self.default_space && wikis.iter().any(|w| w == default_wiki) {
+            return Some(default_wiki.to_owned());
+        }
+        None
+    }
+
+    /// The space a wiki's pages belong to (inverse of `wiki_for_space`).
+    pub fn space_for_wiki(&self, wiki: &str, wikis: &[String], default_wiki: &str) -> String {
+        if let Some(def) = self.defs.iter().find(|d| d.wiki.as_deref() == Some(wiki)) {
+            return def.name.clone();
+        }
+        if self
+            .wiki_for_space(&self.default_space, wikis, default_wiki)
+            .as_deref()
+            == Some(wiki)
+        {
+            return self.default_space.clone();
+        }
+        wiki.to_owned()
+    }
+
+    /// Every space that currently has a wiki: explicit definitions, the
+    /// default space, and each registered wiki under its own space.
+    pub fn known_spaces(&self, wikis: &[String], default_wiki: &str) -> Vec<String> {
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        for wiki in wikis {
+            out.insert(self.space_for_wiki(wiki, wikis, default_wiki));
+        }
+        out.into_iter().collect()
+    }
 }
 
 /// A validated, loaded registry.
 #[derive(Clone, Debug)]
 pub struct AccessRegistry {
     default_space: String,
+    spaces: SpaceMap,
     tokens: Vec<LoadedToken>,
 }
 
@@ -180,6 +277,19 @@ impl AccessRegistry {
             .clone()
             .unwrap_or_else(|| DEFAULT_SPACE.to_owned());
         validate_space_name(&default_space)?;
+        let mut space_names = BTreeSet::new();
+        for def in &file.spaces {
+            validate_space_name(&def.name)?;
+            if !space_names.insert(def.name.clone()) {
+                return Err(format!("duplicate space '{}'", def.name));
+            }
+        }
+        let mut space_wikis = BTreeSet::new();
+        for wiki in file.spaces.iter().filter_map(|d| d.wiki.as_ref()) {
+            if !space_wikis.insert(wiki.clone()) {
+                return Err(format!("wiki '{wiki}' is mapped to more than one space"));
+            }
+        }
         let mut names = BTreeSet::new();
         let mut hashes = BTreeSet::new();
         let mut tokens = Vec::new();
@@ -208,6 +318,12 @@ impl AccessRegistry {
                         .map_err(|e| format!("token '{}': {e}", entry.name))?;
                 }
             }
+            if entry.scopes.contains(&Scope::Admin) && !entry.spaces.iter().any(|s| s == "*") {
+                return Err(format!(
+                    "token '{}': the admin scope sees every tool and space; set spaces = [\"*\"]",
+                    entry.name
+                ));
+            }
             if let Some(ds) = &entry.default_space {
                 validate_space_name(ds).map_err(|e| format!("token '{}': {e}", entry.name))?;
                 let grant = SpaceGrant::from_list(&entry.spaces);
@@ -220,10 +336,17 @@ impl AccessRegistry {
             }
             tokens.push(LoadedToken { entry, hash });
         }
+        let spaces = SpaceMap::new(&default_space, file.spaces);
         Ok(Self {
             default_space,
+            spaces,
             tokens,
         })
+    }
+
+    /// The configured space ↔ wiki map.
+    pub fn space_map(&self) -> &SpaceMap {
+        &self.spaces
     }
 
     /// The registry-wide default space.
@@ -605,6 +728,59 @@ mod tests {
     fn default_space_falls_back_to_first_granted() {
         let reg = registry(&block("codex", "c", "\"read\"", "\"company\""));
         assert_eq!(reg.resolve_bearer("c").unwrap().default_space, "company");
+    }
+
+    #[test]
+    fn space_map_defaults_and_explicit_wiki() {
+        let wikis = vec!["main".to_owned(), "company".to_owned(), "notes".to_owned()];
+        let map = SpaceMap::default();
+        // personal has no wiki of its name → global default wiki.
+        assert_eq!(
+            map.wiki_for_space("personal", &wikis, "main").as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            map.wiki_for_space("company", &wikis, "main").as_deref(),
+            Some("company")
+        );
+        assert_eq!(map.wiki_for_space("insurance", &wikis, "main"), None);
+        assert_eq!(map.space_for_wiki("main", &wikis, "main"), "personal");
+        assert_eq!(map.space_for_wiki("company", &wikis, "main"), "company");
+        assert_eq!(map.space_for_wiki("notes", &wikis, "main"), "notes");
+        assert_eq!(
+            map.known_spaces(&wikis, "main"),
+            vec![
+                "company".to_owned(),
+                "notes".to_owned(),
+                "personal".to_owned()
+            ]
+        );
+        let map = SpaceMap::new(
+            "personal",
+            vec![SpaceDef {
+                name: "company".to_owned(),
+                wiki: Some("notes".to_owned()),
+            }],
+        );
+        assert_eq!(
+            map.wiki_for_space("company", &wikis, "main").as_deref(),
+            Some("notes")
+        );
+        assert_eq!(map.space_for_wiki("notes", &wikis, "main"), "company");
+    }
+
+    #[test]
+    fn registry_rejects_bad_space_defs() {
+        assert!(AccessRegistry::from_toml("[[spaces]]\nname=\"Bad Name\"\n").is_err());
+        assert!(
+            AccessRegistry::from_toml("[[spaces]]\nname=\"a\"\n[[spaces]]\nname=\"a\"\n").is_err()
+        );
+        assert!(
+            AccessRegistry::from_toml(
+                "[[spaces]]\nname=\"a\"\nwiki=\"w\"\n[[spaces]]\nname=\"b\"\nwiki=\"w\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

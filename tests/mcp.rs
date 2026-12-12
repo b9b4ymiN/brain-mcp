@@ -36,9 +36,10 @@ impl AiProvider for SmokeAiProvider {
 }
 
 #[test]
-fn tool_list_returns_39_tools() {
+fn tool_list_returns_40_tools() {
+    // 39 v1 tools + v2 `brain_recall` (P0.2).
     let tools = tools::tool_list();
-    assert_eq!(tools.len(), 39);
+    assert_eq!(tools.len(), 40);
 }
 
 #[test]
@@ -490,6 +491,7 @@ fn mcp_tool_dispatch_smoke_calls_every_registered_tool() {
         ),
         ("brain_status", args(json!({}))),
         ("brain_search", args(json!({"query": "test"}))),
+        ("brain_recall", args(json!({"query": "test"}))),
         ("brain_get", args(json!({"subject": "test"}))),
         (
             "brain_capture",
