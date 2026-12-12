@@ -30,6 +30,7 @@ pub mod console;
 /// default, per-type threshold), domain eval report, and model/prompt
 /// regression report.
 pub mod consolidation;
+pub mod consolidation_report;
 pub mod default_schemas;
 /// Reproducible deployment contract (Task 6.1) — Docker Compose manifest,
 /// health/readiness gates, secret references, platform targets.

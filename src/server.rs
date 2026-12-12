@@ -481,6 +481,32 @@ async fn run_web_supervisor(
 // ── serve (orchestration) ─────────────────────────────────────────────────────
 
 /// Start the wiki server — spawns stdio, HTTP, ACP, and watcher transports as configured.
+/// Build the AI provider from `[provider]` (used by `serve` and by the
+/// v2 P2.2 consolidation report). `Ok(None)` when the provider is not
+/// enabled.
+pub fn build_ai_provider(
+    provider_cfg: &crate::config::ProviderSection,
+    state_dir: &std::path::Path,
+) -> std::result::Result<Option<Arc<dyn crate::provider::AiProvider>>, String> {
+    let Some((cfg, compliance)) = provider_cfg.resolve().map_err(|e| format!("{e}"))? else {
+        return Ok(None);
+    };
+    let compliance_log_path = state_dir.join("provider_compliance.jsonl");
+    // `[provider] timeout_secs` (default 600) — found live 2026-07-19:
+    // the previous hardcoded 60 s `reqwest` client timeout was too
+    // short for `brain_extract` against reasoning models (a single
+    // ~4 KB chunk measured 119 s end-to-end against glm-4.6).
+    let provider_timeout = std::time::Duration::from_secs(provider_cfg.timeout_secs);
+    let adapter = crate::provider::ZaiHttpAdapter::with_timeout(
+        cfg,
+        compliance,
+        compliance_log_path,
+        provider_timeout,
+    )
+    .map_err(|e| format!("failed to construct AI provider adapter (compliance log unwritable?): {e}"))?;
+    Ok(Some(Arc::new(adapter)))
+}
+
 pub async fn serve(
     config_path: &std::path::Path,
     http_port: Option<u16>,
@@ -646,36 +672,13 @@ pub async fn serve(
     // via `[provider] enabled = true`; a misconfiguration degrades to "no
     // provider" with a warning rather than failing the whole server, the
     // same pattern used above for a `SemanticStore::open` failure.
-    match provider_cfg.resolve() {
-        Ok(Some((cfg, compliance))) => {
-            let compliance_log_path = state_dir.join("provider_compliance.jsonl");
-            // `[provider] timeout_secs` (default 600) — found live 2026-07-19:
-            // the previous hardcoded 60 s `reqwest` client timeout was too
-            // short for `brain_extract` against reasoning models (a single
-            // ~4 KB chunk measured 119 s end-to-end against glm-4.6).
-            let provider_timeout = std::time::Duration::from_secs(provider_cfg.timeout_secs);
-            match crate::provider::ZaiHttpAdapter::with_timeout(
-                cfg,
-                compliance,
-                compliance_log_path,
-                provider_timeout,
-            ) {
-                Ok(adapter) => {
-                    let provider: Arc<dyn crate::provider::AiProvider> = Arc::new(adapter);
-                    mcp_server = mcp_server.with_ai_provider(provider.clone());
-                    tracing::info!(
-                        timeout_secs = provider_cfg.timeout_secs,
-                        "AI provider wired: brain_extract/brain_propose enabled"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "failed to construct AI provider adapter (compliance log unwritable?); \
-                         brain_extract/brain_propose remain disabled"
-                    );
-                }
-            }
+    match build_ai_provider(&provider_cfg, &state_dir) {
+        Ok(Some(provider)) => {
+            mcp_server = mcp_server.with_ai_provider(provider);
+            tracing::info!(
+                timeout_secs = provider_cfg.timeout_secs,
+                "AI provider wired: brain_extract/brain_propose enabled"
+            );
         }
         Ok(None) => {
             tracing::debug!("[provider] not enabled; brain_extract/brain_propose remain disabled");
@@ -683,7 +686,7 @@ pub async fn serve(
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "[provider] misconfigured; brain_extract/brain_propose remain disabled"
+                "[provider] misconfigured or adapter unavailable; brain_extract/brain_propose remain disabled"
             );
         }
     }

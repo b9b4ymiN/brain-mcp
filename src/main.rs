@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::Parser;
 
 use llm_wiki::cli::{
-    Cli, Commands, ConfigAction, ContentAction, IndexAction, LogsAction, RecoveryAction,
+    BrainAction, Cli, Commands, ConfigAction, ContentAction, IndexAction, LogsAction, RecoveryAction,
     SchemaAction, SpacesAction, TokenAction, WebAction,
 };
 use llm_wiki::config;
@@ -43,6 +43,93 @@ fn selected_wiki_paths(
 }
 
 /// `llm-wiki token ...` (v2 P0.1). Never writes a token to disk or logs.
+/// `llm-wiki brain ...` (v2 P2.2).
+fn run_brain_command(config_path: &Path, action: BrainAction) -> Result<()> {
+    match action {
+        BrainAction::ConsolidationReport {
+            no_ai,
+            max_ai_groups,
+            out,
+            format,
+        } => {
+            let manager = WikiEngine::build(config_path)?;
+            let (state_dir, provider_cfg, serve_cfg) = {
+                let engine = manager.state.read();
+                (
+                    engine.state_dir.clone(),
+                    engine.config.provider.clone(),
+                    engine.config.serve.clone(),
+                )
+            };
+            // the store checks that its root sits directly under state_dir,
+            // so both must be absolute (a relative --config would fail)
+            let state_dir = std::fs::canonicalize(&state_dir).unwrap_or(state_dir);
+            let semantic_root = state_dir.join("semantic-store");
+            if !semantic_root.join("store.marker.json").exists() {
+                anyhow::bail!("semantic store not found at {}", semantic_root.display());
+            }
+            let store = llm_wiki::semantic::SemanticStore::open(
+                &semantic_root,
+                llm_wiki::semantic::SemanticConfig::enabled_for(&state_dir),
+            )?;
+            let space_map = match serve_cfg.resolve_mcp_access_file() {
+                Some(path) => llm_wiki::access::AccessRegistry::load(&path)?
+                    .space_map()
+                    .clone(),
+                None => llm_wiki::access::SpaceMap::default(),
+            };
+            let provider = if no_ai {
+                None
+            } else {
+                llm_wiki::server::build_ai_provider(&provider_cfg, &state_dir)
+                    .map_err(|e| anyhow::anyhow!(e))?
+            };
+            let opts = llm_wiki::consolidation_report::RunOptions {
+                use_ai: !no_ai,
+                max_ai_groups,
+                now: chrono::Utc::now(),
+            };
+            let report =
+                llm_wiki::consolidation_report::run(&store, provider.as_deref(), &space_map, &opts)?;
+            let dir = out
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state_dir.join("reports").join("consolidation"));
+            std::fs::create_dir_all(&dir)?;
+            let stem = report.generated_at.format("%Y-%m-%dT%H%M%SZ").to_string();
+            let json_path = dir.join(format!("{stem}.json"));
+            let md_path = dir.join(format!("{stem}.md"));
+            std::fs::write(&json_path, serde_json::to_string_pretty(&report)?)?;
+            std::fs::write(&md_path, llm_wiki::consolidation_report::to_markdown(&report))?;
+            if is_json(&format) {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} claims checked, {} findings ({} from the AI). {}.",
+                    report.claims_checked,
+                    report.findings.len(),
+                    report.findings.iter().filter(|f| f.source == "ai").count(),
+                    report.writes
+                );
+                if report.ai.enabled {
+                    println!(
+                        "AI: {} calls; sent {:?}; skipped {:?}",
+                        report.ai.calls,
+                        report.ai.spaces_sent,
+                        report
+                            .ai
+                            .spaces_skipped
+                            .iter()
+                            .map(|s| s.space.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                println!("Report: {} and {}", md_path.display(), json_path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_token_command(action: TokenAction) -> Result<()> {
     use llm_wiki::access;
     let split = |raw: &str| -> Vec<String> {
@@ -993,6 +1080,7 @@ fn main() -> Result<()> {
         // volume) and an external cron copies the result onto the `/backups`
         // bind-mount for off-host rotation.
         Commands::Token { action } => run_token_command(action)?,
+        Commands::Brain { action } => run_brain_command(&config_path, action)?,
         Commands::Recovery { action } => match action {
             RecoveryAction::Backup { output, format } => {
                 let (state_dir, semantic_root) = {

@@ -244,6 +244,34 @@ pub enum Commands {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Brain maintenance reports (v2 P2.2). Report only: never changes data.
+    Brain {
+        /// The brain subcommand.
+        #[command(subcommand)]
+        action: BrainAction,
+    },
+}
+
+/// Subcommands for `llm-wiki brain` (v2 P2.2).
+#[derive(Subcommand)]
+pub enum BrainAction {
+    /// Find duplicate and conflicting claims and write a report (JSON +
+    /// Markdown). Reads only. With `[provider] enabled = true` it also asks
+    /// the AI, but only about spaces whose outbound rule is `allow`.
+    ConsolidationReport {
+        /// Rules only; never call the AI provider.
+        #[arg(long)]
+        no_ai: bool,
+        /// Most subjects sent to the AI in one run.
+        #[arg(long, default_value_t = crate::consolidation_report::DEFAULT_MAX_AI_GROUPS)]
+        max_ai_groups: usize,
+        /// Directory for the report files (default: <state_dir>/reports/consolidation).
+        #[arg(long)]
+        out: Option<String>,
+        /// Output format on stdout: text | json
+        #[arg(long)]
+        format: Option<String>,
+    },
 }
 
 /// Subcommands for `llm-wiki token` (v2 P0.1).
