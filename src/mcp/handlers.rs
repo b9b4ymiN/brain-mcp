@@ -1251,6 +1251,10 @@ pub fn handle_brain_ingest_source(
         return Err("source produced no content to ingest".to_owned());
     }
 
+    let ingest_space = match arg_str(args, "wiki") {
+        Some(wiki) => server.space_of_wiki(&wiki),
+        None => server.access().default_space.clone(),
+    };
     let ctx = server.brain_context(store)?;
     let mut captured = Vec::with_capacity(chunks.len());
     for (index, chunk) in chunks.iter().enumerate() {
@@ -1265,10 +1269,17 @@ pub fn handle_brain_ingest_source(
                 },
             )
             .map_err(|e| format!("{e}"))?;
+        // v2 P2.3: remember the chunk's space for brain_extract's outbound rule.
+        if let Some(inbox) = &server.page_inbox {
+            inbox
+                .record_capture_space(&ctx.client_id().to_string(), &chunk_operation_id, &ingest_space)
+                .map_err(|e| format!("{e}"))?;
+        }
         captured.push(serde_json::json!({
             "operation_id": chunk_operation_id,
             "event_seq": outcome.event.event_seq,
             "bytes": chunk.len(),
+            "space": ingest_space,
         }));
     }
 
@@ -1305,6 +1316,18 @@ pub fn handle_brain_extract(server: &McpServer, args: &Map<String, Value>) -> To
         .unwrap_or_else(|| crate::extraction::EXTRACTION_PROMPT_VERSION.to_owned());
 
     let ctx = server.brain_context(store)?;
+    // v2 P2.3: the chunk's space decides whether it may leave the server.
+    // Checked before anything is read or sent. A chunk captured before
+    // P2.3 has no recorded space and counts as the default space.
+    let capture_space = match &server.page_inbox {
+        Some(inbox) => inbox
+            .capture_space(&ctx.client_id().to_string(), &capture_operation_id)
+            .map_err(|e| format!("{e}"))?,
+        None => None,
+    }
+    .unwrap_or_else(|| server.space_map().default_space().to_owned());
+    server.require_space(&capture_space)?;
+    server.space_map().require_outbound(&capture_space)?;
     let rendition_bytes = store
         .read_capture(&ctx, &capture_operation_id)
         .map_err(|e| format!("{e}"))?;
@@ -1393,7 +1416,8 @@ pub fn handle_brain_extract(server: &McpServer, args: &Map<String, Value>) -> To
                         privacy_label: crate::semantic::PrivacyLabel::LocalOnly,
                         valid_from: None,
                         valid_to: None,
-                        space: arg_str(args, "space"),
+                        // v2 P2.3: claims land in the chunk's space.
+                        space: Some(capture_space.clone()),
                     },
                 },
             )

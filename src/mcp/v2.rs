@@ -37,6 +37,8 @@ pub const AGENT_TOOLS: &[(&str, Scope)] = &[
     ("brain_propose", Scope::Propose),
     ("brain_ingest_source", Scope::Propose),
     ("brain_confirm", Scope::Confirm),
+    // v2 P2.5: GLM worker tokens.
+    ("brain_extract", Scope::Extract),
 ];
 
 /// True if `access` may see (and call) tool `name`.

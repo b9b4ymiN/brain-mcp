@@ -14,6 +14,7 @@
     accessGet,
     accessSpaceAdd,
     accessSpacePolicy,
+    accessSpaceOutbound,
     accessSpaceRemove,
     accessTokenCreate,
     accessTokenUpdate,
@@ -22,6 +23,7 @@
     ApiError,
     type AccessView,
     type PageWrite,
+    type Outbound,
   } from '../lib/api'
   import type { ToastStore } from '../lib/toast.svelte'
   import HoloPanel from './HoloPanel.svelte'
@@ -173,7 +175,7 @@
 
       <h3 class="acc-title">Spaces</h3>
       <table class="acc-table">
-        <thead><tr><th>Space</th><th>Page writes</th><th>Tokens</th><th></th></tr></thead>
+        <thead><tr><th>Space</th><th>Page writes</th><th>Send to AI</th><th>Tokens</th><th></th></tr></thead>
         <tbody>
           {#each view.spaces as space (space.name)}
             <tr>
@@ -188,6 +190,18 @@
                 >
                   <option value="auto">auto (write at once)</option>
                   <option value="inbox">inbox (needs approval)</option>
+                </select>
+              </td>
+              <td>
+                <select
+                  value={space.outbound}
+                  disabled={busy}
+                  onchange={(e) =>
+                    void run(`AI rule for ${space.name} changed`, () =>
+                      accessSpaceOutbound(space.name, (e.currentTarget as HTMLSelectElement).value as Outbound))}
+                >
+                  <option value="deny">deny (stays on this server)</option>
+                  <option value="allow">allow (after secret filter)</option>
                 </select>
               </td>
               <td class="acc-mono">{space.tokens.join(', ') || '—'}</td>

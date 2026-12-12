@@ -531,7 +531,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_extract",
-            "Extract claims from a quarantined chunk via the real AI provider, validate evidence against actual rendition bytes, and propose the supported ones",
+            "Extract claims from a quarantined chunk via the real AI provider, validate evidence against actual rendition bytes, and propose the supported ones. Refused before any network call when the chunk's space has outbound = deny; claims land in the chunk's space",
             schema(
                 json!({
                     "capture_operation_id": str_prop("The chunk capture operation id (from brain_ingest_source) to extract from"),

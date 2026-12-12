@@ -26,10 +26,12 @@ default_space = "personal"
 [[spaces]]
 name = "personal"
 page_write = "auto"     # default for the default space
+outbound = "allow"      # default for the default space: may go to GLM (secret filter still applies)
 
 [[spaces]]
 name = "company"
 page_write = "inbox"    # default for every other space
+outbound = "deny"       # default for every other space: never sent to the AI provider
 
 [[tokens]]
 name = "claude-code"
@@ -50,6 +52,12 @@ scopes = ["read", "propose"]
 spaces = ["personal"]
 
 [[tokens]]
+name = "glm-worker"     # runs brain_extract on chunks it ingested itself
+sha256 = "<...>"
+scopes = ["propose", "extract"]
+spaces = ["personal"]
+
+[[tokens]]
 name = "admin"
 sha256 = "<...>"
 scopes = ["admin"]
@@ -57,7 +65,9 @@ spaces = ["*"]
 ```
 
 Scopes: `read` (search and read), `propose` (propose claims and pages,
-ingest sources), `confirm` (approve or reject someone else's proposal),
+ingest sources), `extract` (run `brain_extract`: send this token's own
+ingested chunks to the AI provider, only from spaces with
+`outbound = "allow"`), `confirm` (approve or reject someone else's proposal),
 `admin` (every tool, every space; may approve its own proposals).
 
 Legacy `BRAIN_MCP_TOKENS` keeps working and acts as admin. A server bound
@@ -211,6 +221,26 @@ intended entry point, close or restrict that listener.
 |---|---|
 | Default space `personal` | `default_space` |
 | `page_write`: auto for the default space, inbox elsewhere | `[[spaces]] page_write` |
+| `outbound`: allow for the default space, deny elsewhere | `[[spaces]] outbound` |
 | Profile + procedure pages always need approval | code (`page_inbox::ALWAYS_INBOX_TYPES`) |
 | Agent tool set (7 tools) | code (`mcp::v2::AGENT_TOOLS`) |
 | JWT clock skew 60 s, key cache 1 h, refetch gap 30 s | code (`cf_access`) |
+
+## Outbound rule per space (v2 P2.3)
+
+Every call to the AI provider (GLM via Z.ai) checks the space of the
+content first:
+
+- `brain_extract`: the space recorded when the chunk was ingested
+  (`brain_ingest_source` stores it in `v2-pages.sqlite3`, table
+  `capture_spaces`). A chunk ingested before this change has no record and
+  counts as the default space. The caller must still hold that space, and
+  the extracted claims land in that space.
+- Console AI review: the proposal's space. When the space is `deny`, only
+  the deterministic checks run (`ai_used: false`). When it is `allow`, the
+  prompt carries only existing claims from that same space.
+
+`deny` is refused before anything is read or sent. `allow` still goes
+through the secret filter. Change the rule in Console › Config ›
+Access ("Send to AI"), or with `outbound = "allow" | "deny"` in the file;
+it applies to the next request without a restart.

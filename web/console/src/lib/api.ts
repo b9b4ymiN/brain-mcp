@@ -1247,12 +1247,16 @@ export function events(): EventSource {
 
 export type PageWrite = 'auto' | 'inbox'
 
+/** v2 P2.3: may this space's content be sent to the AI provider? */
+export type Outbound = 'allow' | 'deny'
+
 export interface AccessSpace {
   name: string
   default: boolean
   wiki: string | null
   path: string | null
   page_write: PageWrite
+  outbound: Outbound
   tokens: string[]
 }
 
@@ -1294,6 +1298,11 @@ export function accessSpaceAdd(name: string, pageWrite: PageWrite): Promise<Acce
 
 export function accessSpacePolicy(name: string, pageWrite: PageWrite): Promise<AccessView> {
   return accessPost(`/access/spaces/${encodeURIComponent(name)}/policy`, { page_write: pageWrite })
+}
+
+/** v2 P2.3: set a space's outbound rule for the AI provider. */
+export function accessSpaceOutbound(name: string, outbound: Outbound): Promise<AccessView> {
+  return accessPost(`/access/spaces/${encodeURIComponent(name)}/policy`, { outbound })
 }
 
 /** Remove a space from the registry and unmount its wiki. Files stay in Git. */

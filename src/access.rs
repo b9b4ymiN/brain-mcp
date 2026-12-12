@@ -62,6 +62,10 @@ pub enum Scope {
     Propose,
     /// Confirm proposals made by someone else.
     Confirm,
+    /// v2 P2.5: run `brain_extract` (send this token's own captured chunks
+    /// to the AI provider, subject to each space's outbound rule, and
+    /// propose the extracted claims). For a GLM worker token.
+    Extract,
     /// Full access: every tool, every capability, may confirm own proposals.
     Admin,
 }
@@ -73,9 +77,10 @@ impl Scope {
             "read" => Ok(Self::Read),
             "propose" => Ok(Self::Propose),
             "confirm" => Ok(Self::Confirm),
+            "extract" => Ok(Self::Extract),
             "admin" => Ok(Self::Admin),
             other => Err(format!(
-                "unknown scope '{other}' (expected read, propose, confirm or admin)"
+                "unknown scope '{other}' (expected read, propose, confirm, extract or admin)"
             )),
         }
     }
@@ -88,6 +93,7 @@ impl Scope {
             // "propose a write" from the v2 point of view.
             Self::Propose => &[Capability::Propose, Capability::Capture],
             Self::Confirm => &[Capability::Confirm],
+            Self::Extract => &[Capability::Propose],
             Self::Admin => &[
                 Capability::Read,
                 Capability::Capture,
@@ -105,6 +111,7 @@ impl Scope {
             Self::Read => "read",
             Self::Propose => "propose",
             Self::Confirm => "confirm",
+            Self::Extract => "extract",
             Self::Admin => "admin",
         }
     }
@@ -177,6 +184,31 @@ pub struct SpaceDef {
     /// procedure pages always go to the Inbox whatever this says.
     #[serde(default)]
     pub page_write: Option<PageWrite>,
+    /// v2 P2.3: may this space's content be sent to the AI provider (GLM)?
+    /// `allow` = yes, after the secret filter; `deny` = refused before any
+    /// network call. Default: `allow` for the default space, `deny` for
+    /// every other space.
+    #[serde(default)]
+    pub outbound: Option<Outbound>,
+}
+
+/// Outbound rule for a space (v2 P2.3).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Outbound {
+    /// Content may go to the AI provider (secret filter still applies).
+    Allow,
+    /// Content never leaves this server.
+    Deny,
+}
+
+impl Outbound {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outbound::Allow => "allow",
+            Outbound::Deny => "deny",
+        }
+    }
 }
 
 /// Page write policy for a space (v2 P0.4).
@@ -244,6 +276,35 @@ impl SpaceMap {
             PageWrite::Auto
         } else {
             PageWrite::Inbox
+        }
+    }
+
+    /// Outbound rule for `space` (v2 P2.3): the space's `outbound` setting,
+    /// else `allow` for the default space and `deny` otherwise.
+    pub fn outbound(&self, space: &str) -> Outbound {
+        if let Some(rule) = self
+            .defs
+            .iter()
+            .find(|d| d.name == space)
+            .and_then(|d| d.outbound)
+        {
+            return rule;
+        }
+        if space == self.default_space {
+            Outbound::Allow
+        } else {
+            Outbound::Deny
+        }
+    }
+
+    /// `Ok` when `space`'s content may be sent to the AI provider.
+    pub fn require_outbound(&self, space: &str) -> Result<(), String> {
+        match self.outbound(space) {
+            Outbound::Allow => Ok(()),
+            Outbound::Deny => Err(format!(
+                "space '{space}' keeps its content on this server (outbound = deny); \
+                 nothing was sent to the AI provider"
+            )),
         }
     }
 
@@ -908,9 +969,13 @@ mod tests {
                 name: "company".to_owned(),
                 wiki: Some("notes".to_owned()),
                 page_write: Some(PageWrite::Auto),
+                outbound: None,
             }],
         );
         assert_eq!(map.page_write("company"), PageWrite::Auto);
+        assert_eq!(map.outbound("personal"), Outbound::Allow);
+        assert_eq!(map.outbound("company"), Outbound::Deny);
+        assert!(map.require_outbound("company").is_err());
         assert_eq!(map.page_write("personal"), PageWrite::Auto);
         assert_eq!(map.page_write("other"), PageWrite::Inbox);
         assert_eq!(SpaceMap::default().page_write("company"), PageWrite::Inbox);

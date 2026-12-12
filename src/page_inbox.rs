@@ -184,7 +184,14 @@ impl PageInbox {
                note TEXT,
                UNIQUE(uri, actor, day, outcome)
              );
-             CREATE INDEX IF NOT EXISTS procedure_runs_uri ON procedure_runs(uri);",
+             CREATE INDEX IF NOT EXISTS procedure_runs_uri ON procedure_runs(uri);
+             CREATE TABLE IF NOT EXISTS capture_spaces(
+               client_id TEXT NOT NULL,
+               operation_id TEXT NOT NULL,
+               space TEXT NOT NULL,
+               at TEXT NOT NULL,
+               PRIMARY KEY(client_id, operation_id)
+             );",
         )?;
         // A crash between claiming a proposal and recording the decision
         // leaves it `applying`. Put it back to `proposed`: if the write did
@@ -360,6 +367,30 @@ impl PageInbox {
             last_pass,
             last_fail,
         })
+    }
+
+    /// Remember which space a captured chunk came from (v2 P2.3), so a
+    /// later `brain_extract` applies that space's outbound rule. The first
+    /// record for an operation wins (captures are idempotent).
+    pub fn record_capture_space(&self, client_id: &str, operation_id: &str, space: &str) -> Result<()> {
+        let _guard = self.lock.lock();
+        self.conn()?.execute(
+            "INSERT OR IGNORE INTO capture_spaces(client_id,operation_id,space,at) VALUES (?1,?2,?3,?4)",
+            params![client_id, operation_id, space, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The space recorded for a captured chunk, if any.
+    pub fn capture_space(&self, client_id: &str, operation_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()?
+            .query_row(
+                "SELECT space FROM capture_spaces WHERE client_id=?1 AND operation_id=?2",
+                params![client_id, operation_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// True when a pending proposal for `uri` exists.

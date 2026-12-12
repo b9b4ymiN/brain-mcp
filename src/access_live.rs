@@ -152,6 +152,7 @@ pub fn add_space(file: &mut AccessFile, name: &str, page_write: Option<PageWrite
         name: name.to_owned(),
         wiki: None,
         page_write,
+        outbound: None,
     });
     Ok(())
 }
@@ -187,14 +188,38 @@ pub fn remove_space(file: &mut AccessFile, name: &str) -> Result<Vec<String>, St
 
 /// Set a space's page write policy (adds a definition if there is none).
 pub fn set_space_policy(file: &mut AccessFile, name: &str, page_write: PageWrite) -> Result<(), String> {
+    set_space_rules(file, name, Some(page_write), None)
+}
+
+/// Set a space's page-write policy and/or outbound rule (v2 P2.3). `None`
+/// leaves that rule as it is.
+pub fn set_space_rules(
+    file: &mut AccessFile,
+    name: &str,
+    page_write: Option<PageWrite>,
+    outbound: Option<crate::access::Outbound>,
+) -> Result<(), String> {
     validate_space_name(name)?;
-    match file.spaces.iter_mut().find(|d| d.name == name) {
-        Some(def) => def.page_write = Some(page_write),
-        None => file.spaces.push(SpaceDef {
-            name: name.to_owned(),
-            wiki: None,
-            page_write: Some(page_write),
-        }),
+    if page_write.is_none() && outbound.is_none() {
+        return Err("nothing to change: give page_write and/or outbound".to_owned());
+    }
+    let def = match file.spaces.iter().position(|d| d.name == name) {
+        Some(i) => &mut file.spaces[i],
+        None => {
+            file.spaces.push(SpaceDef {
+                name: name.to_owned(),
+                wiki: None,
+                page_write: None,
+                outbound: None,
+            });
+            file.spaces.last_mut().expect("just pushed")
+        }
+    };
+    if let Some(p) = page_write {
+        def.page_write = Some(p);
+    }
+    if let Some(o) = outbound {
+        def.outbound = Some(o);
     }
     Ok(())
 }

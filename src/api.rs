@@ -1109,6 +1109,29 @@ async fn ai_review(
     existing.extend(current.future.iter().cloned());
     existing.extend(current.past.iter().cloned());
 
+    // v2 P2.3: the proposal's space decides whether the AI review may send
+    // anything out, and only claims from that same space go with it.
+    let space_map = state
+        .access_registry
+        .as_ref()
+        .map(|r| r.current().space_map().clone())
+        .unwrap_or_default();
+    let proposal_space = proposal
+        .space
+        .clone()
+        .unwrap_or_else(|| space_map.default_space().to_owned());
+    let outbound_ok = space_map.require_outbound(&proposal_space).is_ok();
+    let claim_spaces = state
+        .store
+        .claim_spaces()
+        .map_err(|e| map_semantic_error(&e))?;
+    existing.retain(|c| {
+        claim_spaces
+            .get(&c.claim_id)
+            .map(|s| s == &proposal_space)
+            .unwrap_or(false)
+    });
+
     let input = crate::quality::QualityCheckerInput {
         proposal,
         evidence: &evidence,
@@ -1129,7 +1152,13 @@ async fn ai_review(
     // `(empty, false)` — graceful degradation to deterministic-only, no
     // error surfaced to the client (matches brain_extract posture).
     let mut ai_used = false;
-    if let Some(provider) = state.ai_provider.clone() {
+    if !outbound_ok {
+        tracing::info!(
+            space = %proposal_space,
+            "AI review skipped: space keeps its content on this server (outbound = deny)"
+        );
+    }
+    if let Some(provider) = state.ai_provider.clone().filter(|_| outbound_ok) {
         let ai_checker = crate::quality::AiQualityChecker::new(provider);
         let (ai_tags, ran) = ai_checker.check(&input).await;
         tags.extend(ai_tags);
@@ -2265,6 +2294,7 @@ fn access_view(registry: &crate::access_live::LiveRegistry, engine: &crate::engi
                 "wiki": wiki,
                 "path": wiki.as_ref().and_then(|w| paths.get(w)),
                 "page_write": map.page_write(&name).as_str(),
+                "outbound": map.outbound(&name).as_str(),
                 "tokens": tokens,
             })
         })
@@ -2274,7 +2304,7 @@ fn access_view(registry: &crate::access_live::LiveRegistry, engine: &crate::engi
     json!({
         "file": registry.path().map(|p| p.display().to_string()),
         "default_space": reg.default_space(),
-        "scopes": ["read", "propose", "confirm", "admin"],
+        "scopes": ["read", "propose", "confirm", "extract", "admin"],
         "spaces": spaces,
         "tokens": tokens,
     })
@@ -2385,7 +2415,19 @@ async fn access_space_add(
 
 #[derive(Deserialize)]
 struct SpacePolicyBody {
-    page_write: String,
+    #[serde(default)]
+    page_write: Option<String>,
+    /// v2 P2.3: `allow` | `deny`.
+    #[serde(default)]
+    outbound: Option<String>,
+}
+
+fn parse_outbound(raw: &str) -> Result<crate::access::Outbound, String> {
+    match raw {
+        "allow" => Ok(crate::access::Outbound::Allow),
+        "deny" => Ok(crate::access::Outbound::Deny),
+        other => Err(format!("outbound must be 'allow' or 'deny', got '{other}'")),
+    }
 }
 
 async fn access_space_policy(
@@ -2401,13 +2443,22 @@ async fn access_space_policy(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let policy = match parse_page_write(&body.page_write) {
+    let policy = match body.page_write.as_deref().map(parse_page_write).transpose() {
         Ok(p) => p,
         Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
     };
-    match registry.update(|f| crate::access_live::set_space_policy(f, &name, policy)) {
+    let outbound = match body.outbound.as_deref().map(parse_outbound).transpose() {
+        Ok(o) => o,
+        Err(e) => return access_error(StatusCode::BAD_REQUEST, e),
+    };
+    match registry.update(|f| crate::access_live::set_space_rules(f, &name, policy, outbound)) {
         Ok(()) => {
-            tracing::info!(space = %name, page_write = policy.as_str(), "console: space policy changed");
+            tracing::info!(
+                space = %name,
+                page_write = policy.map(|p| p.as_str()),
+                outbound = outbound.map(|o| o.as_str()),
+                "console: space policy changed"
+            );
             Json(access_view(&registry, &engine)).into_response()
         }
         Err(e) => access_error(StatusCode::BAD_REQUEST, e),
