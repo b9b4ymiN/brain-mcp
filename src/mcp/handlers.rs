@@ -977,9 +977,26 @@ pub fn handle_brain_status(server: &McpServer, _args: &Map<String, Value>) -> To
     let claims = store
         .all_claims_current(head, chrono::Utc::now())
         .map_err(|e| format!("{e}"))?;
+    // v2 P0.3: count only claims in spaces the caller may read.
+    let active_claims = if server.claim_read_filter().is_none() {
+        claims.active.len()
+    } else {
+        let spaces = store.claim_spaces().map_err(|e| format!("{e}"))?;
+        claims
+            .active
+            .iter()
+            .filter(|c| {
+                let space = spaces
+                    .get(&c.claim_id)
+                    .map(String::as_str)
+                    .unwrap_or(crate::semantic::DEFAULT_CLAIM_SPACE);
+                server.can_read_claim_space(space)
+            })
+            .count()
+    };
     let payload = serde_json::json!({
         "ledger_head": head,
-        "active_claims": claims.active.len(),
+        "active_claims": active_claims,
         "schema_version": store.schema_version(),
         "status": "healthy",
     });
@@ -998,8 +1015,15 @@ pub fn handle_brain_search(server: &McpServer, args: &Map<String, Value>) -> Too
     // Delegate to FTS5-backed search. The query is passed through verbatim —
     // FTS5 (trigram tokenizer) handles its own tokenization, so lowercasing
     // here would break phrase queries and is unnecessary.
+    // v2 P0.3: never return claims from spaces the caller does not hold.
+    let spaces: Option<Vec<String>> = match (server.claim_read_filter(), arg_str(args, "space")) {
+        (None, None) => None,
+        (None, Some(one)) => Some(vec![one]),
+        (Some(granted), None) => Some(granted),
+        (Some(granted), Some(one)) => Some(granted.into_iter().filter(|s| *s == one).collect()),
+    };
     let hits = store
-        .search_claims(&query, domain.as_deref(), top_k)
+        .search_claims_in_spaces(&query, domain.as_deref(), spaces.as_deref(), top_k)
         .map_err(|e| format!("{e}"))?;
 
     let payload = serde_json::json!({
@@ -1011,6 +1035,7 @@ pub fn handle_brain_search(server: &McpServer, args: &Map<String, Value>) -> Too
             "predicate": h.predicate,
             "value": h.value,
             "domain": h.domain,
+            "space": h.space,
             "score": h.score,
         })).collect::<Vec<_>>(),
     });
@@ -1049,6 +1074,14 @@ pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHa
         .all_claims_current(head, chrono::Utc::now())
         .map_err(|e| format!("{e}"))?;
 
+    // v2 P0.3: keep only claims in spaces the caller may read.
+    let spaces = store.claim_spaces().map_err(|e| format!("{e}"))?;
+    let space_of = |id: &uuid::Uuid| {
+        spaces
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| crate::semantic::DEFAULT_CLAIM_SPACE.to_owned())
+    };
     let results: Vec<serde_json::Value> = claims
         .active
         .iter()
@@ -1058,7 +1091,7 @@ pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHa
             {
                 return false;
             }
-            c.subject == subject
+            c.subject == subject && server.can_read_claim_space(&space_of(&c.claim_id))
         })
         .map(|c| {
             serde_json::json!({
@@ -1067,6 +1100,7 @@ pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHa
                 "predicate": c.predicate,
                 "value": c.value,
                 "domain": c.domain,
+                "space": space_of(&c.claim_id),
                 "kind": c.claim_kind,
                 "origin": format!("{:?}", c.origin),
                 "provenance": c.provenance_kind,
@@ -1309,6 +1343,7 @@ pub fn handle_brain_extract(server: &McpServer, args: &Map<String, Value>) -> To
                         privacy_label: crate::semantic::PrivacyLabel::LocalOnly,
                         valid_from: None,
                         valid_to: None,
+                        space: arg_str(args, "space"),
                     },
                 },
             )
@@ -1377,6 +1412,7 @@ pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> To
                     privacy_label: crate::semantic::PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: arg_str(args, "space"),
                 },
             },
         )
@@ -1449,6 +1485,7 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
                     privacy_label: crate::semantic::PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
+                    space: arg_str(args, "space"),
                 },
             },
         )

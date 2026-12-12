@@ -82,6 +82,7 @@ fn draft(valid_from: Option<DateTime<Utc>>, valid_to: Option<DateTime<Utc>>) -> 
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from,
         valid_to,
+        space: None,
     }
 }
 

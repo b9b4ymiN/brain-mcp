@@ -62,6 +62,7 @@ fn custom_draft(
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None,
         valid_to: None,
+        space: None,
     }
 }
 
@@ -504,6 +505,7 @@ fn false_positive_rate_on_30_confirmed_claims_reported() {
             provenance_kind: cv.provenance_kind.clone(),
             submitted_at: Utc::now(), // synthetic; not used by rules
             event_seq: cv.confirmed_event_seq,
+            space: None,
         };
         let input = QualityCheckerInput {
             proposal: &p,

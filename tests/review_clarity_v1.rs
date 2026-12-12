@@ -53,6 +53,7 @@ fn detect_conflicts_finds_duplicate_in_pending() {
             provenance_kind: "inference".to_string(),
             submitted_at: Utc::now(),
             event_seq: 1,
+            space: None,
         }
     }
 

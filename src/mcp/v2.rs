@@ -109,6 +109,20 @@ impl McpServer {
         }
     }
 
+    /// Claim spaces the caller may read: `None` = every space (admin or a
+    /// `*` grant), else exactly the granted spaces (P0.3).
+    pub fn claim_read_filter(&self) -> Option<Vec<String>> {
+        match &self.access().spaces {
+            crate::access::SpaceGrant::All => None,
+            crate::access::SpaceGrant::Only(set) => Some(set.iter().cloned().collect()),
+        }
+    }
+
+    /// True if the caller may read a claim stored in `space`.
+    pub fn can_read_claim_space(&self, space: &str) -> bool {
+        self.access().can_use_space(space)
+    }
+
     /// The space of a tool call: explicit `space` arg, else the space of an
     /// explicit `wiki` arg, else the caller's default space.
     pub fn target_space(&self, args: &Map<String, Value>) -> String {
@@ -156,6 +170,20 @@ pub fn prepare_args(
             args.remove("space");
             args.insert("wiki".to_owned(), Value::String(wiki));
         }
+        // P0.3: claim writes land in one space — the explicit `space` arg or
+        // the caller's default space — which must be granted.
+        "brain_propose" | "brain_capture" | "brain_extract" => {
+            let space = arg_str(&args, "space")
+                .unwrap_or_else(|| server.access().default_space.clone());
+            crate::access::validate_space_name(&space)?;
+            server.require_space(&space)?;
+            args.insert("space".to_owned(), Value::String(space));
+        }
+        "brain_search" => {
+            if let Some(space) = arg_str(&args, "space") {
+                server.require_space(&space)?;
+            }
+        }
         "brain_get" => {
             if let Some(uri) = arg_str(&args, "uri") {
                 let wiki = page_wiki(server, &uri, arg_str(&args, "wiki").as_deref())?;
@@ -173,12 +201,6 @@ pub fn page_wiki(server: &McpServer, uri: &str, wiki_flag: Option<&str>) -> Resu
     let (entry, _slug) = crate::slug::WikiUri::resolve(uri, wiki_flag, &engine.config)
         .map_err(|e| format!("{e}"))?;
     Ok(entry.name)
-}
-
-/// The space a claim belongs to. Claims carry no space before the P0.3
-/// migration; until then every claim belongs to the default space.
-pub fn claim_space(server: &McpServer, _hit: &crate::semantic::ClaimSearchHit) -> String {
-    server.space_map().default_space().to_owned()
 }
 
 // ── brain_recall ──────────────────────────────────────────────────────────────
@@ -274,16 +296,22 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
     }
 
     if let Some(store) = &server.semantic_store {
-        // Over-fetch so space filtering still leaves up to top_k claims.
+        // P0.3: claims are filtered by space inside the query. A token
+        // reads only its granted spaces; `spaces` narrows that further.
+        let claim_spaces: Option<Vec<String>> = match (server.claim_read_filter(), requested_spaces(args)) {
+            (None, None) => None,
+            (None, Some(wanted)) => Some(wanted),
+            (Some(granted), None) => Some(granted),
+            (Some(granted), Some(wanted)) => {
+                Some(granted.into_iter().filter(|s| wanted.contains(s)).collect())
+            }
+        };
         let hits = store
-            .search_claims(&query, None, top_k * 4)
+            .search_claims_in_spaces(&query, None, claim_spaces.as_deref(), top_k)
             .map_err(|e| format!("{e}"))?;
         let mut rank = 0usize;
         for hit in &hits {
-            let space = claim_space(server, hit);
-            if !spaces.contains(&space) {
-                continue;
-            }
+            let space = hit.space.clone();
             add(
                 format!("claim:{}", hit.claim_id),
                 rank,

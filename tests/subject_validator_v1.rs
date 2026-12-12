@@ -223,6 +223,7 @@ fn quality_checker_with_validator_flags_bad_subject() {
         provenance_kind: "inference".to_string(),
         submitted_at: Utc::now(),
         event_seq: 1,
+        space: None,
     };
     let ev = EvidenceSummary {
         provenance_kind: "inference".to_string(),

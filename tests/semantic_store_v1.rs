@@ -43,6 +43,7 @@ fn draft() -> ClaimDraft {
         privacy_label: PrivacyLabel::LocalOnly,
         valid_from: None::<DateTime<Utc>>,
         valid_to: None::<DateTime<Utc>>,
+        space: None,
     }
 }
 

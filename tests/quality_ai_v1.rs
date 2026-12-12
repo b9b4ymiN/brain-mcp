@@ -71,6 +71,7 @@ fn proposal_with_excerpt(
         provenance_kind: provenance_kind.to_string(),
         submitted_at: Utc::now(),
         event_seq: 1,
+        space: None,
     };
     let excerpt_opt = if excerpt.is_empty() {
         None
