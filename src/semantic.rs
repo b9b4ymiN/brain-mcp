@@ -334,6 +334,71 @@ pub struct ClaimDraft {
     pub space: Option<String>,
 }
 
+/// How a claim search query is run (v2 P1.3).
+///
+/// Cause of the reported "หุ้น does not find ถือหุ้น" bug, found by running
+/// it: the trigram index itself matches that substring (any term of three
+/// or more characters is found inside longer words). What failed was the
+/// query handling around it. The raw query went straight into FTS5 `MATCH`,
+/// so (1) a term shorter than three characters (`AI`, `JD`, `หา`, and Thai
+/// words with combining marks can be shorter than they look) has no trigram
+/// and silently matched nothing, and (2) punctuation was parsed as FTS5
+/// syntax: `brain-mcp` → "no such column: mcp", `owner:Best` → column
+/// filter, `c++` / `PTT.` → syntax error, all of which surfaced as zero
+/// results.
+///
+/// Now every whitespace-separated term is literal and all terms must match
+/// (AND). Terms of 3+ characters become quoted FTS5 phrases (any `"` is
+/// removed; a trailing `*` is dropped because trigram matching is already a
+/// substring match). Shorter terms filter subject, predicate, value and
+/// domain: an ASCII letters/digits term (`AI`, `JD`) must be a whole word,
+/// case-insensitive, so `ai` does not hit `brain`; any other short term
+/// (Thai) is a substring. FTS5 operators (`OR`, `NOT`, `NEAR`) are no longer
+/// interpreted.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ClaimQueryPlan {
+    /// FTS5 MATCH expression, if any term has 3+ characters.
+    pub fts: Option<String>,
+    /// Lowercased ASCII letters/digits terms shorter than 3 characters,
+    /// matched as whole words.
+    pub words: Vec<String>,
+    /// Other lowercased terms shorter than 3 characters, matched as
+    /// substrings.
+    pub substrings: Vec<String>,
+}
+
+impl ClaimQueryPlan {
+    fn is_empty(&self) -> bool {
+        self.fts.is_none() && self.words.is_empty() && self.substrings.is_empty()
+    }
+}
+
+/// Build the [`ClaimQueryPlan`] for a user query.
+pub fn claim_query_plan(query: &str) -> ClaimQueryPlan {
+    let mut phrases = Vec::new();
+    let mut words = Vec::new();
+    let mut substrings = Vec::new();
+    for raw in query.split_whitespace() {
+        let term: String = raw.trim_end_matches('*').chars().filter(|c| *c != '"').collect();
+        if term.is_empty() {
+            continue;
+        }
+        if term.chars().count() >= 3 {
+            phrases.push(format!("\"{term}\""));
+        } else if term.chars().all(|c| c.is_ascii_alphanumeric()) {
+            words.push(term.to_ascii_lowercase());
+        } else {
+            substrings.push(term.to_lowercase());
+        }
+    }
+    ClaimQueryPlan {
+        fts: (!phrases.is_empty()).then(|| phrases.join(" AND ")),
+        words,
+        substrings,
+    }
+}
+
+
 /// A single search result from FTS5-ranked claim search (`SemanticStore::search_claims`).
 /// `value` is rehydrated from the confirmation event payload (claim_status
 /// stores no value column) via the same path `claims_current` uses.
@@ -4267,12 +4332,23 @@ impl SemanticStore {
             .map_err(database_error)?;
         let connection = &transaction;
 
+        // v2 P1.3: the query is no longer passed to MATCH verbatim. See
+        // [`claim_query_plan`] for why; terms of 3+ characters become quoted
+        // trigram phrases, shorter terms a substring filter.
+        let plan = claim_query_plan(query);
+        if plan.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
         // FTS5 MATCH + active-row filter + optional domain / space filters.
         // JOIN on rowid (the FTS content_rowid is claim_status's implicit
         // INTEGER rowid, NOT the TEXT claim_id — see run_fts5_forward).
         // BM25 column weights: subject=10, predicate=5, value_flat=1, domain=2.
-        let mut sql = String::from(
-            "SELECT fts.rowid,
+        let mut sql = match &plan.fts {
+            Some(expr) => {
+                bind.push(rusqlite::types::Value::Text(expr.clone()));
+                String::from(
+                    "SELECT fts.rowid,
                     cs.claim_id, cs.subject, cs.predicate, cs.domain,
                     cs.confirmed_event_seq,
                     bm25(claim_search_fts, 10.0, 5.0, 1.0, 2.0) AS score,
@@ -4282,9 +4358,47 @@ impl SemanticStore {
              WHERE claim_search_fts MATCH ?
                AND cs.superseded_by_event_seq IS NULL
                AND cs.retracted_at_event_seq IS NULL",
-        );
-        let mut bind: Vec<rusqlite::types::Value> =
-            vec![rusqlite::types::Value::Text(query.to_owned())];
+                )
+            }
+            // Only short terms: no trigram can match them, scan the active
+            // rows with the substring filter below. Score 0 for all; newest
+            // confirmation first.
+            None => String::from(
+                "SELECT cs.rowid,
+                    cs.claim_id, cs.subject, cs.predicate, cs.domain,
+                    cs.confirmed_event_seq,
+                    0.0 AS score,
+                    cs.space
+             FROM claim_status cs
+             WHERE cs.superseded_by_event_seq IS NULL
+               AND cs.retracted_at_event_seq IS NULL",
+            ),
+        };
+        for word in &plan.words {
+            let pattern = format!("*[^a-z0-9]{word}[^a-z0-9]*");
+            sql.push_str(
+                " AND ((' ' || lower(cs.subject) || ' ') GLOB ?1x \
+                 OR (' ' || lower(cs.predicate) || ' ') GLOB ?1x \
+                 OR (' ' || lower(cs.value_flat) || ' ') GLOB ?1x \
+                 OR (' ' || lower(cs.domain) || ' ') GLOB ?1x)"
+                    .replace("?1x", "?")
+                    .as_str(),
+            );
+            for _ in 0..4 {
+                bind.push(rusqlite::types::Value::Text(pattern.clone()));
+            }
+        }
+        for term in &plan.substrings {
+            sql.push_str(
+                " AND (instr(lower(cs.subject), ?1x) > 0 OR instr(lower(cs.predicate), ?1x) > 0 \
+                 OR instr(lower(cs.value_flat), ?1x) > 0 OR instr(lower(cs.domain), ?1x) > 0)"
+                    .replace("?1x", "?")
+                    .as_str(),
+            );
+            for _ in 0..4 {
+                bind.push(rusqlite::types::Value::Text(term.clone()));
+            }
+        }
         if let Some(d) = domain {
             sql.push_str(" AND cs.domain = ?");
             bind.push(rusqlite::types::Value::Text(d.to_owned()));
@@ -4297,7 +4411,7 @@ impl SemanticStore {
                 bind.push(rusqlite::types::Value::Text(space.clone()));
             }
         }
-        sql.push_str(" ORDER BY score ASC LIMIT ?");
+        sql.push_str(" ORDER BY score ASC, cs.confirmed_event_seq DESC LIMIT ?");
         bind.push(rusqlite::types::Value::Integer(top_k as i64));
         let mut stmt = connection.prepare(&sql).map_err(database_error)?;
         let rows: Vec<(i64, String, String, String, String, i64, f64, String)> = stmt
