@@ -92,10 +92,13 @@ pub fn create(
             // earlier run created `.git` but its commit failed. A failed
             // commit is treated as on a fresh create: `committed` stays
             // false and the next run tries again.
-            if git::current_head(&path).is_none()
-                && let Ok(hash) = git::commit(&path, &format!("create: {name}"))
-            {
-                committed = !hash.is_empty();
+            if git::current_head(&path).is_none() {
+                match git::commit(&path, &format!("create: {name}")) {
+                    Ok(hash) => committed = !hash.is_empty(),
+                    Err(e) => {
+                        tracing::warn!(wiki = name, error = %e, "first commit failed; the next create will retry")
+                    }
+                }
             }
             ensure_engine_dirs(config_path)?;
             if set_default {
@@ -126,6 +129,9 @@ pub fn create(
 
     // Initial commit
     let commit_result = git::commit(&path, &format!("create: {name}"));
+    if let Err(ref e) = commit_result {
+        tracing::warn!(wiki = name, error = %e, "first commit failed; the next create will retry");
+    }
     if let Ok(ref hash) = commit_result
         && !hash.is_empty()
     {
