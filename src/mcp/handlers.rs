@@ -1054,19 +1054,69 @@ pub fn handle_brain_get(server: &McpServer, args: &Map<String, Value>) -> ToolHa
         let ops::ContentReadResult::Page(content) = read else {
             return Err(format!("{uri} is not a page"));
         };
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "uri": uri,
             "space": space,
             "content": content,
         });
+        // P1.5 (from semantic_get / wiki_content_read): pages linking here.
+        if arg_bool(args, "backlinks") || arg_bool(args, "with_backlinks") {
+            let (_entry, slug) = WikiUri::resolve(&uri, Some(&wiki), &engine.config)
+                .map_err(|e| format!("{e}"))?;
+            let links = ops::backlinks_for(&engine, &wiki, slug.as_str())
+                .map_err(|e| format!("{e}"))?;
+            payload["backlinks"] = serde_json::json!(
+                links
+                    .iter()
+                    .map(|l| serde_json::json!({
+                        "uri": format!("wiki://{wiki}/{}", l.slug),
+                        "title": l.title,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
         let s = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
         return ok_text(s);
     }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
+    // P1.5: one claim by id.
+    if let Some(id) = arg_str(args, "id") {
+        let claim_id = uuid::Uuid::parse_str(&id).map_err(|_| format!("'{id}' is not a claim id"))?;
+        let head = store.ledger_head().map_err(|e| format!("{e}"))?;
+        let claims = store
+            .all_claims_current(head, chrono::Utc::now())
+            .map_err(|e| format!("{e}"))?;
+        let spaces = store.claim_spaces().map_err(|e| format!("{e}"))?;
+        let space = spaces
+            .get(&claim_id)
+            .cloned()
+            .unwrap_or_else(|| crate::semantic::DEFAULT_CLAIM_SPACE.to_owned());
+        let found = claims
+            .active
+            .iter()
+            .find(|c| c.claim_id == claim_id)
+            .filter(|_| server.can_read_claim_space(&space))
+            .ok_or_else(|| format!("no current claim {id} in your spaces"))?;
+        let payload = serde_json::json!({
+            "claim_id": found.claim_id,
+            "subject": found.subject,
+            "predicate": found.predicate,
+            "value": found.value,
+            "domain": found.domain,
+            "space": space,
+            "kind": found.claim_kind,
+            "origin": format!("{:?}", found.origin),
+            "provenance": found.provenance_kind,
+            "entity_id": found.entity_id,
+            "confidence": found.confidence_basis_points as f64 / 10_000.0,
+        });
+        let s = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
+        return ok_text(s);
+    }
     let subject = arg_str(args, "subject")
-        .ok_or_else(|| "one of subject or uri is required".to_owned())?;
+        .ok_or_else(|| "one of id, subject or uri is required".to_owned())?;
     let domain_filter = arg_str(args, "domain");
 
     let head = store.ledger_head().map_err(|e| format!("{e}"))?;

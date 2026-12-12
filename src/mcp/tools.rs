@@ -580,12 +580,14 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_get",
-            "Read one thing: the confirmed claims for a subject, or a wiki page by uri",
+            "Read one thing in full: a page or procedure by uri/slug, a claim by id, or the confirmed claims for a subject",
             schema(
                 json!({
+                    "id": opt_str("A claim id (UUID) or a page uri/slug"),
+                    "uri": opt_str("Page or procedure to read, e.g. wiki://personal/concepts/x"),
                     "subject": opt_str("Subject whose confirmed claims to read"),
-                    "uri": opt_str("Page to read, e.g. wiki://personal/concepts/x"),
                     "domain": opt_str("Filter claims by domain"),
+                    "backlinks": {"type": "boolean", "description": "With a page: also list pages that link to it"},
                 }),
                 &[],
             ),
@@ -639,7 +641,7 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_propose",
-            "Propose a change. A claim: give operation_id, subject, predicate, value, and utterance (the text the claim comes from) — always 'proposed', never auto-confirmed; another token approves it. A page: give uri and content (full Markdown with frontmatter) — written at once where the space allows it, otherwise queued for approval; profile and procedure pages always need approval.",
+            "Propose a change. A claim: give operation_id, subject, predicate, value, and utterance (the text the claim comes from) — always 'proposed', never auto-confirmed; another token approves it. A page: give uri and content (full Markdown with frontmatter), or uri with type and title for a new empty page — written at once where the space allows it, otherwise queued for approval; profile and procedure pages always need approval.",
             schema(
                 json!({
                     "operation_id": opt_str("Unique operation id (for idempotency; required for claims)"),
@@ -649,6 +651,8 @@ pub fn tool_list() -> Vec<Tool> {
                     "utterance": opt_str("Source text the claim comes from, e.g. what the user said (kept as evidence)"),
                     "uri": opt_str("Page to write, e.g. wiki://personal/concepts/x (page proposals)"),
                     "content": opt_str("Full page content including frontmatter (page proposals)"),
+                    "type": opt_str("New page without content: page type (default concept)"),
+                    "title": opt_str("New page without content: title (default: the slug)"),
                     "domain": opt_str("Optional domain tag (e.g. stocks, projects). Entity Identity Reform: domain is a categorization tag, not part of entity identity."),
                     "method": opt_str("Inference method (e.g. llm_extraction). Default: agent"),
                     "model": opt_str("Model name/id used for the inference"),

@@ -199,6 +199,23 @@ pub fn prepare_args(
             }
         }
         "brain_get" => {
+            // P1.5: brain_get absorbs semantic_get (`page_id`),
+            // procedural_get (`proc_id`) and a generic `id`. A claim id
+            // (UUID) stays in `id`; anything else is a page reference.
+            for alias in ["page_id", "proc_id"] {
+                if let Some(v) = args.remove(alias)
+                    && !args.contains_key("uri")
+                {
+                    args.insert("uri".to_owned(), v);
+                }
+            }
+            if let Some(id) = arg_str(&args, "id")
+                && uuid::Uuid::parse_str(&id).is_err()
+                && !args.contains_key("uri")
+            {
+                args.remove("id");
+                args.insert("uri".to_owned(), Value::String(id));
+            }
             if let Some(uri) = arg_str(&args, "uri") {
                 let wiki = page_wiki(server, &uri, arg_str(&args, "wiki").as_deref())?;
                 server.require_space(&server.space_of_wiki(&wiki))?;
@@ -454,6 +471,24 @@ fn claim_item(hit: &crate::semantic::ClaimSearchHit, valid: bool) -> Value {
     })
 }
 
+/// Frontmatter-only page for `brain_propose {uri, type?, title?}` without
+/// `content` (replaces `wiki_content_new` for agents, which wrote to disk
+/// without the write policy).
+pub fn new_page_scaffold(uri: &str, page_type: &str, title: Option<&str>) -> Result<String, String> {
+    if !page_type
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || page_type.is_empty()
+    {
+        return Err(format!("invalid page type '{page_type}'"));
+    }
+    let slug_title = uri.trim_end_matches('/').rsplit('/').next().unwrap_or(uri);
+    let title = title.unwrap_or(slug_title).replace('"', "'");
+    Ok(format!(
+        "---\ntitle: \"{title}\"\ntype: {page_type}\nstatus: draft\n---\n\n"
+    ))
+}
+
 // ── page proposals (P0.4) ─────────────────────────────────────────────────────
 
 fn page_actor(server: &McpServer) -> crate::page_inbox::Actor {
@@ -471,7 +506,16 @@ pub fn handle_page_propose(server: &McpServer, args: &Map<String, Value>) -> Too
         return Err("page writes are not enabled on this server (no page inbox)".to_owned());
     };
     let uri = arg_str_req(args, "uri")?;
-    let content = arg_str_req(args, "content")?;
+    // P1.5 (from wiki_content_new): no `content` proposes a new page
+    // scaffold of `type` (default concept), titled `title` or the slug.
+    let content = match arg_str(args, "content") {
+        Some(c) => c,
+        None => new_page_scaffold(
+            &uri,
+            arg_str(args, "type").as_deref().unwrap_or("concept"),
+            arg_str(args, "title").as_deref(),
+        )?,
+    };
     let wiki = match arg_str(args, "wiki") {
         Some(w) => w,
         None => page_wiki(server, &uri, None)?,
