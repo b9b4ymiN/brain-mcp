@@ -832,7 +832,7 @@ fn spaces_create_mounts_an_unmounted_listed_wiki_before_set_default() {
     let first = dir.path().join("first");
     let second = dir.path().join("second");
     spaces::create(&first, "first", None, false, true, &cfg, None).unwrap();
-    spaces::create(&second, "second", None, false, false, &cfg, None).unwrap();
+    spaces::create(&second, "second", Some("kept"), false, false, &cfg, None).unwrap();
 
     let engine = WikiEngine::build(&cfg).unwrap();
     engine.unmount_wiki("second").unwrap();
@@ -853,4 +853,15 @@ fn spaces_create_mounts_an_unmounted_listed_wiki_before_set_default() {
     let state = engine.state.read();
     assert!(state.spaces.contains_key("second"), "mounted again");
     assert_eq!(state.default_wiki_name(), "second");
+    let entry = state
+        .config
+        .wikis
+        .iter()
+        .find(|w| w.name == "second")
+        .unwrap();
+    assert_eq!(
+        entry.description.as_deref(),
+        Some("kept"),
+        "saved entry reused"
+    );
 }

@@ -34,12 +34,22 @@ pub fn spaces_create(
         // so that it can become the default below.
         let mounted = engine.state.read().spaces.contains_key(name);
         if report.registered || !mounted {
-            let entry = WikiEntry {
+            // For a wiki that was already in the config, mount its saved
+            // entry so its description and remote are kept.
+            let saved = if report.registered {
+                None
+            } else {
+                config::load_global(config_path)?
+                    .wikis
+                    .into_iter()
+                    .find(|w| w.name == name)
+            };
+            let entry = saved.unwrap_or_else(|| WikiEntry {
                 name: name.to_string(),
                 path: report.path.clone(),
                 description: description.map(|s| s.to_string()),
                 remote: None,
-            };
+            });
             engine.mount_wiki(&entry)?;
         }
         // `spaces::create` saved the new default in the config file; keep the
