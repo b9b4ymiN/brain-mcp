@@ -89,9 +89,12 @@ pub fn create(
                 git::init_repo(&path)?;
             }
             // Make the first commit if there is none yet, also when an
-            // earlier run created `.git` but its commit failed.
-            if git::current_head(&path).is_none() {
-                let hash = git::commit(&path, &format!("create: {name}"))?;
+            // earlier run created `.git` but its commit failed. A failed
+            // commit is treated as on a fresh create: `committed` stays
+            // false and the next run tries again.
+            if git::current_head(&path).is_none()
+                && let Ok(hash) = git::commit(&path, &format!("create: {name}"))
+            {
                 committed = !hash.is_empty();
             }
             ensure_engine_dirs(config_path)?;

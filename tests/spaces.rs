@@ -823,6 +823,38 @@ fn create_retries_the_first_commit_when_git_exists_without_one() {
 }
 
 #[test]
+fn create_rerun_treats_a_failed_first_commit_like_a_fresh_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("brain");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"brain\"\n\n[[wikis]]\nname = \"brain\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&wiki_path).unwrap();
+    llm_wiki::git::init_repo(&wiki_path).unwrap();
+    // A stale index lock makes the first commit fail.
+    let lock = wiki_path.join(".git").join("index.lock");
+    std::fs::write(&lock, b"").unwrap();
+
+    let report = spaces::create(&wiki_path, "brain", None, false, true, &cfg, None)
+        .expect("a failed first commit does not fail create");
+    assert!(!report.committed);
+    assert!(llm_wiki::git::current_head(&wiki_path).is_none());
+
+    // Once the lock is gone, the next run makes the commit.
+    let _ = std::fs::remove_file(&lock);
+    let report = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+    assert!(report.committed);
+    assert!(llm_wiki::git::current_head(&wiki_path).is_some());
+}
+
+#[test]
 fn spaces_create_mounts_an_unmounted_listed_wiki_before_set_default() {
     use llm_wiki::engine::WikiEngine;
     use llm_wiki::ops;
