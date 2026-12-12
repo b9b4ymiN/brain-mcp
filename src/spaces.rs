@@ -91,6 +91,7 @@ pub fn create(
                     committed = !hash.is_empty();
                 }
             }
+            ensure_engine_dirs(config_path)?;
             if set_default {
                 set_default_wiki(name, config_path)?;
             }
@@ -134,13 +135,7 @@ pub fn create(
     };
     register(entry, force, config_path)?;
 
-    // Ensure global engine directories exist
-    if let Some(wiki_dir) = config_path.parent() {
-        let logs_dir = wiki_dir.join("logs");
-        if !logs_dir.exists() {
-            std::fs::create_dir_all(&logs_dir)?;
-        }
-    }
+    ensure_engine_dirs(config_path)?;
 
     if set_default {
         set_default_wiki(name, config_path)?;
@@ -153,6 +148,17 @@ pub fn create(
         registered: true,
         committed,
     })
+}
+
+/// Ensure the global engine directories next to the config file exist.
+fn ensure_engine_dirs(config_path: &Path) -> Result<()> {
+    if let Some(wiki_dir) = config_path.parent() {
+        let logs_dir = wiki_dir.join("logs");
+        if !logs_dir.exists() {
+            std::fs::create_dir_all(&logs_dir)?;
+        }
+    }
+    Ok(())
 }
 
 /// Register an existing wiki repository without creating files.

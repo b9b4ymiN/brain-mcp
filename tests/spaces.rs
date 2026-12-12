@@ -728,3 +728,71 @@ fn register_existing_no_prior_toml_creates_wiki_toml() {
         "schemas/ must contain default schema files"
     );
 }
+
+#[test]
+fn create_for_a_wiki_already_in_config_makes_the_logs_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("brain");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"brain\"\n\n[[wikis]]\nname = \"brain\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let logs = cfg.parent().unwrap().join("logs");
+    assert!(!logs.exists());
+
+    spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+
+    assert!(logs.is_dir(), "logs dir created next to the config");
+}
+
+#[test]
+fn spaces_create_set_default_updates_the_running_engine() {
+    use llm_wiki::engine::WikiEngine;
+    use llm_wiki::ops;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_path(dir.path());
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    spaces::create(&first, "first", None, false, true, &cfg, None).unwrap();
+    spaces::create(&second, "second", None, false, false, &cfg, None).unwrap();
+
+    let engine = WikiEngine::build(&cfg).unwrap();
+    assert_eq!(engine.state.read().default_wiki_name(), "first");
+
+    // Re-run create on the wiki that is already in the config, asking for it
+    // to become the default.
+    ops::spaces_create(
+        &second,
+        "second",
+        None,
+        false,
+        true,
+        &cfg,
+        Some(&engine),
+        None,
+    )
+    .unwrap();
+    assert_eq!(engine.state.read().default_wiki_name(), "second");
+
+    // A brand-new wiki with --set-default becomes the running default too.
+    let third = dir.path().join("third");
+    ops::spaces_create(
+        &third,
+        "third",
+        None,
+        false,
+        true,
+        &cfg,
+        Some(&engine),
+        None,
+    )
+    .unwrap();
+    assert_eq!(engine.state.read().default_wiki_name(), "third");
+}
