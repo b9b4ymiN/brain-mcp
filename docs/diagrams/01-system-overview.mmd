@@ -1,0 +1,36 @@
+flowchart LR
+  accTitle: brain-mcp system overview
+  accDescr: MCP agents reach one brain-mcp server through Cloudflare. Each token is checked against the access registry, which decides the tools and spaces it gets. Pages live in Git with a Tantivy index, claims live in a SQLite semantic store, and only spaces that allow it send text to the GLM provider.
+
+  agents(["MCP agents<br>Claude Code · Codex · Claude Desktop<br>claude.ai · n8n"])
+  owner(["Owner<br>web browser"])
+  cf["Cloudflare Tunnel<br>+ Access (optional)"]
+
+  subgraph server ["brain-mcp container  ·  port 2901"]
+    auth{"Bearer token<br>or Cf-Access JWT"}
+    registry[("access.toml<br>scopes · spaces")]
+    mcp["/mcp<br>agent tools"]
+    console["Console + /api/v1<br>Inbox · Search · Access"]
+    wiki[("Wiki spaces<br>Markdown + Git")]
+    index[("Tantivy index<br>BM25 + Thai bigrams")]
+    claims[("Semantic store<br>SQLite claims + audit")]
+    inbox[("Inbox<br>page + claim proposals")]
+  end
+
+  glm(["GLM provider<br>Z.ai"])
+
+  agents -->|"HTTPS /mcp"| cf
+  owner -->|"HTTPS /"| cf
+  cf --> auth
+  auth -.->|"look up token"| registry
+  auth -->|"allowed"| mcp
+  cf --> console
+  mcp -->|"read"| index
+  mcp -->|"read"| claims
+  mcp -->|"propose"| inbox
+  mcp -->|"page_write = auto"| wiki
+  console -->|"approve"| inbox
+  inbox -->|"commit"| wiki
+  inbox -->|"confirm"| claims
+  wiki -.->|"reindex"| index
+  mcp -.->|"outbound = allow only"| glm

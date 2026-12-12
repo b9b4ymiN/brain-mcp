@@ -1,0 +1,26 @@
+flowchart LR
+  accTitle: Source ingest and claim extraction
+  accDescr: brain_ingest_source takes a URL (through an SSRF guard), a file inside the wiki root, or text, splits it into chunks and stores each chunk in a space. brain_extract sends chunks to the GLM provider only when the space allows outbound text and the secret filter passes. Extracted claims wait in the Inbox.
+
+  src(["URL · file · text"])
+  ingest["brain_ingest_source<br>propose scope"]
+  guard["Checks<br>URL: SSRF guard, private IPs blocked<br>file: must be inside the wiki root<br>10 MB cap · content-type allowlist"]
+  chunk["Chunk<br>paragraph boundaries<br>4 KB default"]
+  store[("Semantic store<br>source captures<br>tagged with space")]
+  extract["brain_extract<br>extract scope"]
+  out{"Space outbound?"}
+  filter["Secret filter"]
+  glm(["GLM provider"])
+  stop["Refused<br>nothing is sent"]
+  inbox[("Inbox<br>proposed claims")]
+
+  src --> ingest
+  ingest --> guard
+  guard --> chunk
+  chunk --> store
+  store --> extract
+  extract --> out
+  out -->|"allow"| filter
+  out -->|"deny"| stop
+  filter --> glm
+  glm -->|"claims"| inbox

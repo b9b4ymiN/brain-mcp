@@ -1,0 +1,8 @@
+{
+  "name": "brain-mcp-diagrams",
+  "private": true,
+  "type": "module",
+  "description": "Renders docs/diagrams/*.mmd to SVG with Pele",
+  "scripts": { "render": "node render.mjs" },
+  "devDependencies": { "pele": "1.13.0" }
+}

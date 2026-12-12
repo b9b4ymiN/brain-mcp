@@ -1,0 +1,26 @@
+flowchart LR
+  accTitle: Weekly consolidation report
+  accDescr: A scheduled job runs the consolidation report. The rules pass finds duplicate and conflicting claims locally. The optional AI pass sends grouped claims to GLM only for spaces that allow outbound text, through the secret filter. The job writes JSON and Markdown reports and never changes the store. A person fixes findings in the Inbox.
+
+  cron(["cron / systemd timer<br>weekly"])
+  run["llm-wiki brain<br>consolidation-report"]
+  claims[("Semantic store<br>current claims")]
+  rules["Rules pass<br>same space + subject<br>duplicate · conflict"]
+  ai{"AI pass?<br>outbound = allow"}
+  glm(["GLM provider<br>via secret filter"])
+  skip["Skipped<br>listed in report"]
+  report[("reports/consolidation/<br>time.json · time.md")]
+  person(["Owner"])
+  inbox["Inbox / brain_propose<br>merge · supersede · retract"]
+
+  cron --> run
+  claims -->|"read only"| run
+  run --> rules
+  run --> ai
+  ai -->|"yes"| glm
+  ai -->|"no"| skip
+  rules --> report
+  glm --> report
+  skip --> report
+  report --> person
+  person --> inbox

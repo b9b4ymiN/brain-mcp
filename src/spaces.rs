@@ -82,12 +82,22 @@ pub fn create(
         if existing.name == name {
             ensure_structure(&path, name, description, wiki_root)?;
             crate::web::install_hugo_site(&path, name, wiki_root, false)?;
+            // A wiki listed in the config before it existed on disk (the
+            // shipped examples/config.docker.toml does this) has no Git
+            // repo yet, and every page write needs one.
+            let mut committed = false;
+            if !path.join(".git").exists() {
+                git::init_repo(&path)?;
+                if let Ok(hash) = git::commit(&path, &format!("create: {name}")) {
+                    committed = !hash.is_empty();
+                }
+            }
             return Ok(CreateReport {
                 path: path.to_string_lossy().into(),
                 name: name.into(),
                 created: false,
                 registered: false,
-                committed: false,
+                committed,
             });
         } else if !force {
             bail!(

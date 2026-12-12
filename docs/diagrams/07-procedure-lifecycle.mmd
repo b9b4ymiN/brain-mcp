@@ -1,0 +1,11 @@
+stateDiagram-v2
+  accTitle: Procedure page lifecycle
+  accDescr: Agents report runs of a procedure page. Three passing runs since the last failure, counted once per token per UTC day, propose promoting a page that is not verified to verified, and a failing run of a verified page proposes needs_review. Every status change is a proposal that waits in the Inbox for approval.
+
+  [*] --> draft: page approved
+  draft --> verified: 3 passes (proposal)
+  verified --> needs_review: 1 fail (proposal)
+  needs_review --> verified: 3 passes (proposal)
+  verified --> deprecated: owner edit
+  needs_review --> deprecated: owner edit
+  deprecated --> verified: 3 passes (proposal)

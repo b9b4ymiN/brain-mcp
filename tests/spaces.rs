@@ -113,6 +113,31 @@ fn create_rerun_same_name_skips() {
 }
 
 #[test]
+fn create_inits_git_for_a_wiki_listed_in_config_before_it_exists() {
+    // examples/config.docker.toml lists `[[wikis]] brain` before the folder
+    // exists. `spaces create` must still leave a Git repo behind.
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("brain");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"brain\"\n\n[[wikis]]\nname = \"brain\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&wiki_path).unwrap();
+
+    let report = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+
+    assert!(wiki_path.join(".git").exists(), "git repo created");
+    assert!(report.committed, "initial commit made");
+    assert!(!report.registered, "already in the config");
+}
+
+#[test]
 fn create_rerun_different_name_errors_without_force() {
     let dir = tempfile::tempdir().unwrap();
     let wiki_path = dir.path().join("research");
