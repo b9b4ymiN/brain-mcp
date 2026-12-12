@@ -1372,6 +1372,22 @@ pub fn handle_brain_extract(server: &McpServer, args: &Map<String, Value>) -> To
 // ── brain_* mutation handlers (Phase C Task C2) ──────────────────────────────
 
 pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    capture_claim(server, args, "user_assertion", 9_000)
+}
+
+/// Agent claim proposals through `brain_propose {utterance, ...}` (v2):
+/// the text is kept as evidence like a capture, but the claim is marked
+/// `agent_reported` with lower confidence, so it is not mistaken for the
+/// user's own words. The proposing token is recorded either way.
+pub const AGENT_CLAIM_KIND: &str = "agent_reported";
+const AGENT_CLAIM_CONFIDENCE: u16 = 7_000;
+
+fn capture_claim(
+    server: &McpServer,
+    args: &Map<String, Value>,
+    default_kind: &str,
+    confidence_basis_points: u16,
+) -> ToolHandlerResult {
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
@@ -1382,7 +1398,7 @@ pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> To
     let value_str = arg_str_req(args, "value")?;
     // Entity Identity Reform: domain is optional.
     let domain = arg_str(args, "domain");
-    let claim_kind = arg_str(args, "claim_kind").unwrap_or_else(|| "user_assertion".to_owned());
+    let claim_kind = arg_str(args, "claim_kind").unwrap_or_else(|| default_kind.to_owned());
 
     let value: serde_json::Value =
         serde_json::from_str(&value_str).unwrap_or(serde_json::Value::String(value_str));
@@ -1408,7 +1424,7 @@ pub fn handle_brain_capture(server: &McpServer, args: &Map<String, Value>) -> To
                     value,
                     claim_kind,
                     domain,
-                    confidence_basis_points: 9_000,
+                    confidence_basis_points,
                     privacy_label: crate::semantic::PrivacyLabel::LocalOnly,
                     valid_from: None,
                     valid_to: None,
@@ -1445,7 +1461,7 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
     // claim backed by that text as evidence, which another token can
     // confirm. Without it, an inference that needs evidence ids.
     if args.contains_key("utterance") {
-        return handle_brain_capture(server, args);
+        return capture_claim(server, args, AGENT_CLAIM_KIND, AGENT_CLAIM_CONFIDENCE);
     }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());

@@ -61,7 +61,10 @@ ingest sources), `confirm` (approve or reject someone else's proposal),
 `admin` (every tool, every space; may approve its own proposals).
 
 Legacy `BRAIN_MCP_TOKENS` keeps working and acts as admin. A server bound
-to a non-loopback address refuses to start with no token configured.
+to a non-loopback address (including `http_bind_all_interfaces = true`,
+as in the Docker example config) refuses to start unless at least one
+enabled token is configured, legacy or registry; the registry alone is
+enough.
 Registry edits need a server restart.
 
 ## 2. What an agent sees (P0.2)
@@ -120,17 +123,25 @@ frontmatter). What happens depends on the space's `page_write` policy:
   token.n8n (auto-pass)`).
 - `inbox`: waits for approval; nothing is written until then.
 
-Profile and procedure pages always wait for approval, in every space
-(also when the new content changes the page's type).
+Profile and procedure pages always wait for approval, in every space:
+frontmatter `type` profile, procedure, procedural or runbook (old or new
+content), or a slug under `profile/`, `profiles/`, `procedural/` or
+`procedures/`. A v2 page write commits only that page; anything else
+already staged in the repo stays staged.
 
 Claims: `brain_propose {operation_id, subject, predicate, value,
-utterance}` always creates a proposal.
+utterance}` always creates a proposal. The claim kind defaults to
+`agent_reported` with confidence 0.7 (the utterance is kept as evidence;
+the store still records its provenance as `user_assertion`, and the
+proposing token as `proposed_by`).
 
-Approving: `brain_confirm {}` lists proposals waiting in your spaces;
+Approving: `brain_confirm {}` lists proposals waiting in your spaces (page
+proposals include their content, first 8,000 characters);
 `brain_confirm {proposal_id}` approves, `decision: "reject"` rejects. A
 token cannot approve or reject its own proposal (only an admin may), and
 needs the proposal's space. A page proposal is refused if the page
-changed after it was proposed. The Console API has the same for pages:
+changed after it was proposed. v2 page writes (approve and auto-pass)
+are serialised inside one server process. The Console API has the same for pages:
 `GET /api/v1/pages/inbox`, `GET /api/v1/pages/audit`,
 `POST /api/v1/pages/inbox/{id}/approve|reject`.
 

@@ -518,3 +518,29 @@ async fn pages_carry_their_space() {
         .unwrap_err();
     assert!(err.contains("not granted"), "{err}");
 }
+
+#[test]
+fn rollback_is_refused_while_claims_live_outside_personal() {
+    // Review fix: dropping the space column would put company claims into
+    // `personal` after a later re-upgrade. Rollback must refuse instead.
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("semantic-store");
+    let (store, _) =
+        SemanticStore::create(&root, SemanticConfig::enabled_for(parent.path())).unwrap();
+    let ctx = store.trusted_context();
+    propose_confirm(&store, &ctx, "a", draft("Acme", "pricing", Some("company")));
+    drop(store);
+    let db = root.join("semantic.sqlite3");
+    let store =
+        SemanticStore::open_for_upgrade(&root, SemanticConfig::enabled_for(parent.path())).unwrap();
+    let plan = store.plan_schema_rollback(5, 6).expect("plan");
+    let err = store.rollback_schema_upgrade(&plan).expect_err("must refuse");
+    assert!(err.to_string().contains("restore the pre-upgrade backup"), "{err}");
+    drop(store);
+    assert_eq!(marker_version(&root), 6);
+    assert!(columns(&db).contains(&"space".to_owned()));
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM claim_status WHERE space='company'"),
+        1
+    );
+}

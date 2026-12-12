@@ -7780,6 +7780,22 @@ fn run_space_forward(transaction: &Transaction) -> Result<()> {
 
 /// v2 P0.3 reverse migration (v6 → v5): drop the index, then the column.
 fn run_space_reverse(transaction: &Transaction) -> Result<()> {
+    // Dropping the column loses every claim's space, and a later 5→6 upgrade
+    // would put them all in `personal`, readable by personal-only tokens.
+    // Only allow the rollback while every claim is still `personal`.
+    let other: i64 = transaction
+        .query_row(
+            "SELECT COUNT(*) FROM claim_status WHERE space <> 'personal'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(database_error)?;
+    if other > 0 {
+        return Err(SemanticError::InvalidTransition(format!(
+            "rollback v6 → v5 refused: {other} claim(s) are in a space other than 'personal' \
+             and would lose it (restore the pre-upgrade backup instead)"
+        )));
+    }
     transaction
         .execute("DROP INDEX IF EXISTS claim_status_space", [])
         .map_err(database_error)?;

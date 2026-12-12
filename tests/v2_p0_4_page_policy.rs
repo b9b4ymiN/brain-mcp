@@ -454,3 +454,108 @@ async fn claim_proposals_still_work() {
         .unwrap_err();
     assert!(err.contains("operation_id"), "{err}");
 }
+
+// ── review fixes ─────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn procedure_type_aliases_and_sections_always_go_to_inbox() {
+    let h = harness();
+    let repo = h.root().join("personal");
+    let before = commit_count(&repo);
+    for (uri, ty) in [
+        ("wiki://personal/concepts/deploy-a", "runbook"),
+        ("wiki://personal/concepts/deploy-b", "procedural"),
+        ("wiki://personal/procedural/deploy-c", "concept"),
+        ("wiki://personal/profile/someone", "note"),
+    ] {
+        let r = h
+            .call(N8N, "brain_propose", json!({"uri": uri, "content": page("X", ty, "steps")}))
+            .await
+            .unwrap();
+        assert_eq!(r["status"], "proposed", "{uri} type={ty}: {r}");
+    }
+    assert_eq!(commit_count(&repo), before, "nothing written");
+}
+
+#[tokio::test]
+async fn dot_dot_slug_is_refused_for_read_and_write() {
+    let h = harness();
+    std::fs::write(h.root().join("personal").join("index.md"), "outside wiki root").unwrap();
+    for uri in ["wiki://personal/..", "wiki://personal/concepts/..", "wiki://personal/./x"] {
+        let r = h.call(N8N, "brain_get", json!({"uri": uri})).await;
+        assert!(
+            !format!("{r:?}").contains("outside wiki root"),
+            "{uri} leaked: {r:?}"
+        );
+        let r = h
+            .call(N8N, "brain_propose", json!({"uri": uri, "content": page("X", "concept", "x")}))
+            .await;
+        assert!(r.is_err() || r.as_ref().unwrap()["status"] != "written", "{uri}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn auto_write_commits_only_the_page_not_other_staged_files() {
+    let h = harness();
+    let repo = h.root().join("personal");
+    std::fs::write(repo.join("staged-elsewhere.txt"), "unrelated").unwrap();
+    git(&repo, &["add", "staged-elsewhere.txt"]);
+    let r = h
+        .call(
+            N8N,
+            "brain_propose",
+            json!({"uri": "wiki://personal/concepts/tea", "content": page("Tea", "concept", "Green.")}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "written", "{r}");
+    let files = git(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert!(files.contains("tea.md"), "{files}");
+    assert!(!files.contains("staged-elsewhere"), "{files}");
+    // still staged, not lost
+    let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+    assert!(staged.contains("staged-elsewhere.txt"), "{staged}");
+}
+
+#[tokio::test]
+async fn pending_list_shows_the_page_content() {
+    let h = harness();
+    let r = h
+        .call(
+            CODEX,
+            "brain_propose",
+            json!({"uri": "wiki://company/concepts/pricing", "content": page("Pricing", "concept", "Tier A is 100.")}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "proposed");
+    let list = h.call(DESKTOP, "brain_confirm", json!({})).await.unwrap();
+    let p = &list["pages"][0];
+    assert!(p["content"].as_str().unwrap().contains("Tier A is 100."), "{list}");
+    assert_eq!(p["new_page"], true);
+    assert_eq!(p["content_truncated"], false);
+}
+
+#[tokio::test]
+async fn proposer_cannot_reject_own_page_proposal_but_admin_can() {
+    let h = harness();
+    let r = h
+        .call(
+            DESKTOP,
+            "brain_propose",
+            json!({"uri": "wiki://company/concepts/plan", "content": page("Plan", "concept", "x")}),
+        )
+        .await
+        .unwrap();
+    let id = r["proposal_id"].as_str().unwrap().to_owned();
+    let err = h
+        .call(DESKTOP, "brain_confirm", json!({"proposal_id": id, "decision": "reject"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("cannot reject your own proposal"), "{err}");
+    let r = h
+        .call(ADMIN, "brain_confirm", json!({"proposal_id": id, "decision": "reject"}))
+        .await
+        .unwrap();
+    assert_eq!(r["status"], "rejected");
+}

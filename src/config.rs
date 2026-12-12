@@ -520,12 +520,7 @@ impl ServeConfig {
     /// start. Loopback deployments with no tokens return an empty Vec
     /// (backward compatible with the legacy unauthenticated `/mcp`).
     pub fn resolve_mcp_tokens(&self) -> anyhow::Result<Vec<String>> {
-        let raw = std::env::var(&self.mcp_bearer_tokens_env).unwrap_or_default();
-        let tokens: Vec<String> = raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let tokens = self.parse_mcp_tokens();
         if self.http_bind_all_interfaces && tokens.is_empty() {
             anyhow::bail!(
                 "public HTTP bind (http_bind_all_interfaces=true) requires at least one \
@@ -535,6 +530,18 @@ impl ServeConfig {
             );
         }
         Ok(tokens)
+    }
+
+    /// Legacy `BRAIN_MCP_TOKENS` entries, with no bind-address check (v2:
+    /// [`Self::resolve_mcp_auth`] checks legacy tokens and the registry
+    /// together, so a registry-only server may bind all interfaces).
+    fn parse_mcp_tokens(&self) -> Vec<String> {
+        std::env::var(&self.mcp_bearer_tokens_env)
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
     }
 
     /// The IP the HTTP server will actually bind: `0.0.0.0` when
@@ -570,7 +577,7 @@ impl ServeConfig {
     /// compatible local dev). A configured but unreadable/invalid registry
     /// file is always an error.
     pub fn resolve_mcp_auth(&self) -> anyhow::Result<crate::mcp::bearer_auth::McpAuth> {
-        let legacy_tokens = self.resolve_mcp_tokens()?;
+        let legacy_tokens = self.parse_mcp_tokens();
         let registry = match self.resolve_mcp_access_file() {
             Some(path) => Some(crate::access::AccessRegistry::load(&path)?),
             None => None,

@@ -75,7 +75,7 @@ impl TryFrom<&str> for Slug {
         if s.starts_with('/') {
             bail!("slug cannot start with /: {s}");
         }
-        if s.contains("../") {
+        if s.contains("../") || s.split('/').any(|seg| seg == "." || seg == "..") {
             bail!("slug cannot contain path traversal: {s}");
         }
         // Reject if the last segment has a file extension

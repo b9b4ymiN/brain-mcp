@@ -505,11 +505,18 @@ pub fn handle_claim_confirm(
 
 /// `brain_confirm {}`: pending page and claim proposals in the spaces the
 /// caller may read, so an approver can find what waits.
+/// Characters of a pending page's content shown by `brain_confirm {}`.
+const PENDING_CONTENT_CHARS: usize = 8_000;
+
 pub fn handle_pending_list(server: &McpServer) -> ToolHandlerResult {
     let mut pages = Vec::new();
     if let Some(inbox) = &server.page_inbox {
         for p in inbox.list_pending().map_err(|e| format!("{e}"))? {
             if server.access().can_use_space(&p.space) {
+                // The approver sees what they approve (capped; the full
+                // text is what gets written).
+                let truncated = p.content.chars().count() > PENDING_CONTENT_CHARS;
+                let content: String = p.content.chars().take(PENDING_CONTENT_CHARS).collect();
                 pages.push(serde_json::json!({
                     "proposal_id": p.proposal_id,
                     "kind": "page",
@@ -518,6 +525,9 @@ pub fn handle_pending_list(server: &McpServer) -> ToolHandlerResult {
                     "proposed_by": p.proposer,
                     "reason": p.reason,
                     "created_at": p.created_at,
+                    "new_page": p.base_sha256.is_none(),
+                    "content": content,
+                    "content_truncated": truncated,
                 }));
             }
         }

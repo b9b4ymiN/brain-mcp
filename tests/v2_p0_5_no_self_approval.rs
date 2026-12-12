@@ -236,3 +236,21 @@ async fn pending_list_shows_only_readable_spaces() {
     assert_eq!(claims[0]["space"], "personal");
     assert!(mine["pages"].as_array().unwrap().is_empty(), "{mine}");
 }
+
+#[tokio::test]
+async fn agent_claims_are_marked_agent_reported_not_user_assertion() {
+    let h = harness_with_personal_approver();
+    let id = propose(&h, N8N, "n8n-kind-1", "Kettle", "personal").await;
+    let r = h
+        .call(PERSONAL_APPROVER, "brain_confirm", json!({"proposal_id": id, "decision": "approve"}))
+        .await
+        .expect("approve");
+    assert_eq!(r["status"], "confirmed", "{r}");
+    let got = h
+        .call(N8N, "brain_get", json!({"subject": "Kettle"}))
+        .await
+        .expect("get");
+    let claim = &got["claims"][0];
+    assert_eq!(claim["kind"], "agent_reported", "{got}");
+    assert_eq!(claim["confidence"], 0.7, "{got}");
+}

@@ -341,7 +341,7 @@ pub fn content_write_attributed(
         restore();
         return Err(e);
     }
-    let commit_sha = match git::commit_paths(&repo_root, &[path.as_path()], message) {
+    let commit_sha = match git::commit_only_paths(&repo_root, &[path.as_path()], message) {
         Ok(sha) => sha,
         Err(e) => {
             restore();

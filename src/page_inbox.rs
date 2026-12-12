@@ -34,8 +34,41 @@ use crate::engine::WikiEngine;
 /// File name of the page inbox database inside the state directory.
 pub const PAGE_INBOX_FILE: &str = "v2-pages.sqlite3";
 
-/// Page types that always need approval.
+/// Page types that always need approval. Any type that canonicalises to the
+/// `profile` or `procedural` section counts too (e.g. `runbook`,
+/// `procedural`), see [`always_inbox_kind`].
 pub const ALWAYS_INBOX_TYPES: &[&str] = &["profile", "procedure"];
+
+/// Slug prefixes (first path segment) that always need approval, whatever
+/// the frontmatter says.
+pub const ALWAYS_INBOX_SECTIONS: &[&str] = &["profile", "profiles", "procedural", "procedures"];
+
+/// `Some("profile" | "procedure")` when a page with this frontmatter type
+/// and slug must always go to the inbox.
+pub fn always_inbox_kind(page_type: Option<&str>, slug: &str) -> Option<&'static str> {
+    let by_type = page_type.and_then(|t| {
+        let t = t.trim().to_ascii_lowercase();
+        if ALWAYS_INBOX_TYPES.contains(&t.as_str()) {
+            return Some(if t == "profile" { "profile" } else { "procedure" });
+        }
+        match crate::ops::canonical_section_for_type(&t) {
+            Some("profile") => Some("profile"),
+            Some("procedural") => Some("procedure"),
+            _ => None,
+        }
+    });
+    by_type.or_else(|| {
+        let first = slug.trim_start_matches('/').split('/').next().unwrap_or("");
+        let first = first.to_ascii_lowercase();
+        if !ALWAYS_INBOX_SECTIONS.contains(&first.as_str()) {
+            None
+        } else if first.starts_with("profile") {
+            Some("profile")
+        } else {
+            Some("procedure")
+        }
+    })
+}
 
 /// A stored page proposal.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -78,6 +111,9 @@ pub struct PageAuditEntry {
 pub struct PageInbox {
     path: PathBuf,
     lock: Mutex<()>,
+    /// Held across "check base sha → write → commit" so two v2 page writes
+    /// (approve or auto-pass) never interleave in one server process.
+    apply_lock: Mutex<()>,
 }
 
 impl std::fmt::Debug for PageInbox {
@@ -125,9 +161,17 @@ impl PageInbox {
                commit_sha TEXT
              );",
         )?;
+        // A crash between claiming a proposal and recording the decision
+        // leaves it `applying`. Put it back to `proposed`: if the write did
+        // land, the base-sha check refuses a second approval.
+        conn.execute(
+            "UPDATE page_proposals SET status='proposed' WHERE status='applying'",
+            [],
+        )?;
         Ok(Self {
             path,
             lock: Mutex::new(()),
+            apply_lock: Mutex::new(()),
         })
     }
 
@@ -242,8 +286,34 @@ impl PageInbox {
         Ok(rows)
     }
 
-    /// Mark a proposal decided. Fails if it is no longer `proposed` (so two
-    /// approvers cannot both apply it).
+    /// Claim a pending proposal for approval (`proposed` → `applying`), so
+    /// a concurrent approve or reject of the same proposal fails.
+    fn claim_for_apply(&self, proposal_id: &str) -> Result<()> {
+        let _guard = self.lock.lock();
+        let changed = self.conn()?.execute(
+            "UPDATE page_proposals SET status='applying' WHERE proposal_id=?1 AND status='proposed'",
+            [proposal_id],
+        )?;
+        if changed != 1 {
+            bail!("page proposal {proposal_id} is no longer pending");
+        }
+        Ok(())
+    }
+
+    /// Undo [`Self::claim_for_apply`] after a failed approval.
+    fn release_claim(&self, proposal_id: &str) {
+        let _guard = self.lock.lock();
+        if let Ok(conn) = self.conn() {
+            let _ = conn.execute(
+                "UPDATE page_proposals SET status='proposed' WHERE proposal_id=?1 AND status='applying'",
+                [proposal_id],
+            );
+        }
+    }
+
+    /// Mark a proposal decided. A rejection needs it `proposed`; an approval
+    /// needs it `applying` (claimed by [`Self::claim_for_apply`]), so two
+    /// deciders cannot both win.
     fn decide(
         &self,
         proposal: &PageProposal,
@@ -256,13 +326,19 @@ impl PageInbox {
         } else {
             "reject"
         };
+        let from = if status == "approved" {
+            "applying"
+        } else {
+            "proposed"
+        };
+        let _guard = self.lock.lock();
         let conn = self.conn()?;
         let tx = conn.unchecked_transaction()?;
         let now = Utc::now().to_rfc3339();
         let changed = tx.execute(
             "UPDATE page_proposals SET status=?2, decided_by=?3, decided_at=?4, commit_sha=?5
-             WHERE proposal_id=?1 AND status='proposed'",
-            params![proposal.proposal_id, status, decided_by, now, commit_sha],
+             WHERE proposal_id=?1 AND status=?6",
+            params![proposal.proposal_id, status, decided_by, now, commit_sha, from],
         )?;
         if changed != 1 {
             bail!(
@@ -362,10 +438,12 @@ pub fn submit_page_write(
         bail!("content must not be empty");
     }
     let current = current_page(manager, uri, wiki);
+    let slug = slug_of(manager, uri, wiki);
     let gated_type = [page_type(content), current.as_deref().and_then(page_type)]
         .into_iter()
+        .map(|t| always_inbox_kind(t.as_deref(), &slug))
         .flatten()
-        .find(|t| ALWAYS_INBOX_TYPES.contains(&t.as_str()));
+        .next();
     let reason = match (&gated_type, policy) {
         (Some(t), _) => Some(format!("{t} pages always need approval")),
         (None, PageWrite::Inbox) => {
@@ -393,12 +471,12 @@ pub fn submit_page_write(
             })
         }
         None => {
-            let slug = slug_of(manager, uri, wiki);
             let message = format!(
                 "v2 page write: {slug} [space={space}] by {} (auto-pass)",
                 actor.label
             );
             let result = {
+                let _apply = inbox.apply_lock.lock();
                 let engine = manager.state.read();
                 crate::ops::content_write_attributed(
                     &engine,
@@ -444,7 +522,22 @@ pub fn approve_page(
     let p = inbox
         .get(proposal_id)?
         .ok_or_else(|| anyhow!("no page proposal {proposal_id}"))?;
-    check_decidable(&p, approver, &may_use_space)?;
+    check_decidable(&p, approver, &may_use_space, "approve")?;
+    let _apply = inbox.apply_lock.lock();
+    inbox.claim_for_apply(&p.proposal_id)?;
+    let result = apply_claimed(manager, inbox, &p, approver);
+    if result.is_err() {
+        inbox.release_claim(&p.proposal_id);
+    }
+    result
+}
+
+fn apply_claimed(
+    manager: &WikiEngine,
+    inbox: &PageInbox,
+    p: &PageProposal,
+    approver: &Actor,
+) -> Result<serde_json::Value> {
     let current = current_page(manager, &p.uri, &p.wiki);
     if current.as_deref().map(sha256_hex) != p.base_sha256 {
         bail!(
@@ -469,7 +562,7 @@ pub fn approve_page(
         )?
     };
     let commit = result.commit_sha.filter(|s| !s.is_empty());
-    inbox.decide(&p, "approved", &approver.label, commit.as_deref())?;
+    inbox.decide(p, "approved", &approver.label, commit.as_deref())?;
     Ok(serde_json::json!({
         "status": "approved",
         "proposal_id": p.proposal_id,
@@ -489,13 +582,9 @@ pub fn reject_page(
     let p = inbox
         .get(proposal_id)?
         .ok_or_else(|| anyhow!("no page proposal {proposal_id}"))?;
-    // A proposer may withdraw their own proposal.
-    if p.status != "proposed" {
-        bail!("page proposal {proposal_id} is no longer pending");
-    }
-    if !may_use_space(&p.space) {
-        bail!("space '{}' is not granted to {}", p.space, approver.label);
-    }
+    // Same rule as claims: a non-admin token cannot decide on its own
+    // proposal, approve or reject.
+    check_decidable(&p, approver, &may_use_space, "reject")?;
     inbox.decide(&p, "rejected", &approver.label, None)?;
     Ok(serde_json::json!({
         "status": "rejected",
@@ -509,6 +598,7 @@ fn check_decidable(
     p: &PageProposal,
     approver: &Actor,
     may_use_space: &impl Fn(&str) -> bool,
+    verb: &str,
 ) -> Result<()> {
     if p.status != "proposed" {
         bail!("page proposal {} is no longer pending", p.proposal_id);
@@ -517,7 +607,7 @@ fn check_decidable(
         bail!("space '{}' is not granted to {}", p.space, approver.label);
     }
     if p.proposer == approver.label && !approver.is_admin {
-        bail!("cannot approve your own proposal (only an admin may)");
+        bail!("cannot {verb} your own proposal (only an admin may)");
     }
     Ok(())
 }
@@ -533,6 +623,44 @@ mod tests {
             Some("profile")
         );
         assert_eq!(page_type("no frontmatter"), None);
+    }
+
+    #[test]
+    fn claimed_proposal_cannot_be_rejected_or_claimed_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = PageInbox::open_in(dir.path()).unwrap();
+        let p = inbox
+            .insert_proposal("token.a", "company", "company", "wiki://company/x", "c", None, "r")
+            .unwrap();
+        inbox.claim_for_apply(&p.proposal_id).unwrap();
+        assert!(inbox.claim_for_apply(&p.proposal_id).is_err(), "second approver");
+        assert!(inbox.decide(&p, "rejected", "token.b", None).is_err(), "reject mid-apply");
+        inbox.decide(&p, "approved", "token.c", Some("sha")).unwrap();
+        assert_eq!(inbox.get(&p.proposal_id).unwrap().unwrap().status, "approved");
+
+        // A crash mid-apply leaves `applying`; reopening puts it back.
+        let q = inbox
+            .insert_proposal("token.a", "company", "company", "wiki://company/y", "c", None, "r")
+            .unwrap();
+        inbox.claim_for_apply(&q.proposal_id).unwrap();
+        drop(inbox);
+        let inbox = PageInbox::open_in(dir.path()).unwrap();
+        assert_eq!(inbox.get(&q.proposal_id).unwrap().unwrap().status, "proposed");
+        // release_claim is a no-op unless the row is `applying`.
+        inbox.release_claim(&q.proposal_id);
+        assert_eq!(inbox.list_pending().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn always_inbox_covers_type_aliases_and_sections() {
+        assert_eq!(always_inbox_kind(Some("profile"), "concepts/x"), Some("profile"));
+        assert_eq!(always_inbox_kind(Some("procedure"), "concepts/x"), Some("procedure"));
+        assert_eq!(always_inbox_kind(Some("runbook"), "concepts/x"), Some("procedure"));
+        assert_eq!(always_inbox_kind(Some("Procedural"), "concepts/x"), Some("procedure"));
+        assert_eq!(always_inbox_kind(Some("concept"), "profiles/best"), Some("profile"));
+        assert_eq!(always_inbox_kind(None, "procedural/deploy"), Some("procedure"));
+        assert_eq!(always_inbox_kind(Some("concept"), "concepts/coffee"), None);
+        assert_eq!(always_inbox_kind(None, "concepts/profile-ideas"), None);
     }
 
     #[test]
@@ -584,17 +712,17 @@ mod tests {
             label: "token.a".into(),
             is_admin: false,
         };
-        assert!(check_decidable(&p, &me, &|_| true).is_err());
+        assert!(check_decidable(&p, &me, &|_| true, "approve").is_err());
         let admin = Actor {
             label: "token.a".into(),
             is_admin: true,
         };
-        assert!(check_decidable(&p, &admin, &|_| true).is_ok());
+        assert!(check_decidable(&p, &admin, &|_| true, "approve").is_ok());
         let other = Actor {
             label: "token.b".into(),
             is_admin: false,
         };
-        assert!(check_decidable(&p, &other, &|_| true).is_ok());
-        assert!(check_decidable(&p, &other, &|_| false).is_err());
+        assert!(check_decidable(&p, &other, &|_| true, "approve").is_ok());
+        assert!(check_decidable(&p, &other, &|_| false, "approve").is_err());
     }
 }

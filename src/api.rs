@@ -1973,9 +1973,14 @@ async fn pages_reject(
         label: CONSOLE_ACTOR.to_owned(),
         is_admin: true,
     };
-    match crate::page_inbox::reject_page(&inbox, &proposal_id, &actor, |_| true) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => page_error(StatusCode::CONFLICT, e),
+    let result = tokio::task::spawn_blocking(move || {
+        crate::page_inbox::reject_page(&inbox, &proposal_id, &actor, |_| true)
+    })
+    .await;
+    match result {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => page_error(StatusCode::CONFLICT, e),
+        Err(e) => page_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 

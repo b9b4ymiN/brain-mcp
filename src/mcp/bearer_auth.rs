@@ -149,9 +149,12 @@ impl McpAuth {
     /// token and every registry entry (no early exit across sources) so the
     /// response time does not reveal which source matched.
     pub fn resolve_bearer(&self, presented: &str) -> Option<AccessPrincipal> {
+        // Compare SHA-256 digests (fixed length) so neither the content nor
+        // the length of a legacy token leaks through timing.
+        let presented_hash = crate::access::token_sha256(presented);
         let mut legacy_match = false;
         for token in &self.legacy_tokens {
-            if constant_time_eq(token.as_bytes(), presented.as_bytes()) {
+            if constant_time_eq(&crate::access::token_sha256(token), &presented_hash) {
                 legacy_match = true;
             }
         }

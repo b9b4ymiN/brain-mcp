@@ -207,6 +207,20 @@ fn registry_alone_satisfies_non_loopback_bind() {
 }
 
 #[test]
+fn registry_alone_satisfies_bind_all_interfaces() {
+    // examples/config.docker.toml sets http_bind_all_interfaces = true; a
+    // registry-only deployment (no BRAIN_MCP_TOKENS) must still start.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("access.toml");
+    std::fs::write(&path, registry_toml()).unwrap();
+    let mut c = cfg("127.0.0.1", true, "V2_TEST_TOKENS_NEVER_SET");
+    c.mcp_access_file = Some(path);
+    let auth = c.resolve_mcp_auth().expect("registry-only, all interfaces");
+    assert!(auth.is_configured());
+    assert_eq!(auth.resolve_bearer(CODEX).unwrap().name, "codex");
+}
+
+#[test]
 fn registry_with_only_disabled_tokens_does_not_count_as_auth() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("access.toml");

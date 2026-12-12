@@ -281,6 +281,12 @@ impl SpaceMap {
         {
             return self.default_space.clone();
         }
+        // An unmapped wiki is its own space, unless that name already
+        // belongs to a space mapped to a different wiki (or to the default
+        // space): then it gets a name no token is granted by accident.
+        if self.wiki_for_space(wiki, wikis, default_wiki).as_deref() != Some(wiki) {
+            return format!("unmapped:{wiki}");
+        }
         wiki.to_owned()
     }
 
@@ -652,6 +658,11 @@ pub struct RequestPrincipal(pub std::sync::Arc<AccessPrincipal>);
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// SHA-256 of a token as lowercase hex (what goes in `sha256 = "..."`).
+/// SHA-256 of a bearer token (raw digest).
+pub fn token_sha256(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
 pub fn token_sha256_hex(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
@@ -892,6 +903,26 @@ mod tests {
             Some("notes")
         );
         assert_eq!(map.space_for_wiki("notes", &wikis, "main"), "company");
+    }
+
+    #[test]
+    fn unmapped_wiki_cannot_borrow_a_space_mapped_elsewhere() {
+        let reg = AccessRegistry::from_toml(
+            "[[spaces]]\nname=\"company\"\nwiki=\"corp\"\n[[spaces]]\nname=\"lab\"\n",
+        )
+        .unwrap();
+        let map = reg.space_map();
+        let wikis: Vec<String> = ["main", "corp", "company", "lab", "misc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(map.space_for_wiki("corp", &wikis, "main"), "company");
+        assert_eq!(map.space_for_wiki("company", &wikis, "main"), "unmapped:company");
+        // `lab` has no wiki key: it means the wiki with the same name.
+        assert_eq!(map.space_for_wiki("lab", &wikis, "main"), "lab");
+        // default space `personal` lives in the default wiki `main`.
+        assert_eq!(map.space_for_wiki("main", &wikis, "main"), "personal");
+        assert_eq!(map.space_for_wiki("misc", &wikis, "main"), "misc");
     }
 
     #[test]
