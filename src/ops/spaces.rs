@@ -31,7 +31,8 @@ pub fn spaces_create(
     if let Some(engine) = engine {
         // Hot reload: mount the new wiki in the running engine. A wiki that
         // was already in the config but is not mounted is mounted now too,
-        // so that it can become the default below.
+        // with or without `set_default`: everything in the config is served,
+        // and `set_default` below needs the wiki mounted.
         let mounted = engine.state.read().spaces.contains_key(name);
         if report.registered || !mounted {
             // For a wiki that was already in the config, mount its saved
