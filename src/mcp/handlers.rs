@@ -1441,6 +1441,12 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
     if args.contains_key("uri") {
         return super::v2::handle_page_propose(server, args);
     }
+    // v2 P0.2/P0.5: with the source text (`utterance`) this is a captured
+    // claim backed by that text as evidence, which another token can
+    // confirm. Without it, an inference that needs evidence ids.
+    if args.contains_key("utterance") {
+        return handle_brain_capture(server, args);
+    }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
@@ -1506,23 +1512,38 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
 
 pub fn handle_brain_confirm(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
     let decision = arg_str(args, "decision").unwrap_or_else(|| "approve".to_owned());
-    // v2 P0.4: a page proposal id.
-    if let Some(proposal_id) = arg_str(args, "proposal_id")
-        && let Some(result) = super::v2::handle_page_confirm(server, &proposal_id, &decision)
-    {
-        return result;
+    if decision != "approve" && decision != "reject" {
+        return Err(format!("decision must be approve or reject, not '{decision}'"));
     }
-    if arg_str(args, "proposal_id").is_some() {
-        return Err("unknown proposal_id".to_owned());
+    // v2 P0.4/P0.5: approve or reject by `proposal_id` — a page proposal
+    // or a claim proposal made by any token.
+    if let Some(proposal_id) = arg_str(args, "proposal_id") {
+        if let Some(result) = super::v2::handle_page_confirm(server, &proposal_id, &decision) {
+            return result;
+        }
+        return super::v2::handle_claim_confirm(server, args, &proposal_id, &decision);
     }
+    let Some(proposal_operation_id) = arg_str(args, "proposal_operation_id") else {
+        // No id: list what is waiting for approval.
+        return super::v2::handle_pending_list(server);
+    };
     if decision != "approve" {
-        return Err("decision=reject applies to page proposals (proposal_id)".to_owned());
+        return Err("decision=reject needs proposal_id".to_owned());
+    }
+    // v2 P0.5: `proposal_operation_id` lives in the caller's own operation
+    // namespace, so this path can only ever confirm the caller's own
+    // proposal. Only an admin may do that.
+    if !server.access().is_admin() {
+        return Err(format!(
+            "token '{}' cannot confirm its own proposal ({proposal_operation_id}); another \
+             token with confirm must approve it by proposal_id (only an admin may confirm its own)",
+            server.access().name
+        ));
     }
     let Some(store) = &server.semantic_store else {
         return Err("brain not initialized".to_owned());
     };
     let operation_id = arg_str_req(args, "operation_id")?;
-    let proposal_operation_id = arg_str_req(args, "proposal_operation_id")?;
 
     let ctx = server.brain_context(store)?;
     let outcome = store

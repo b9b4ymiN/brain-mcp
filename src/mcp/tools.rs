@@ -607,13 +607,13 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_confirm",
-            "Approve (or reject) a proposal: a claim you proposed (proposal_operation_id) or any pending page proposal (proposal_id). You cannot approve your own page proposal unless you are an admin.",
+            "Approve or reject a pending proposal by proposal_id (a claim or a page). Call with no arguments to list proposals waiting in your spaces. A token cannot approve its own proposal (only an admin may); proposal_operation_id confirms your own claim and is admin-only.",
             schema(
                 json!({
-                    "operation_id": opt_str("Unique operation id (required for claims)"),
+                    "operation_id": opt_str("Unique operation id (optional; idempotency key)"),
                     "proposal_operation_id": opt_str("The capture/propose operation id of a claim to confirm"),
                     "proposal_id": opt_str("Id of a pending proposal (returned by brain_propose)"),
-                    "decision": opt_str("approve (default) or reject — reject applies to page proposals"),
+                    "decision": opt_str("approve (default) or reject"),
                 }),
                 &[],
             ),
@@ -636,13 +636,14 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_propose",
-            "Propose a change. A claim: give operation_id, subject, predicate, value — always 'proposed', never auto-confirmed. A page: give uri and content (full Markdown with frontmatter) — written at once where the space allows it, otherwise queued for approval; profile and procedure pages always need approval.",
+            "Propose a change. A claim: give operation_id, subject, predicate, value, and utterance (the text the claim comes from) — always 'proposed', never auto-confirmed; another token approves it. A page: give uri and content (full Markdown with frontmatter) — written at once where the space allows it, otherwise queued for approval; profile and procedure pages always need approval.",
             schema(
                 json!({
                     "operation_id": opt_str("Unique operation id (for idempotency; required for claims)"),
                     "subject": opt_str("Claim subject"),
                     "predicate": opt_str("Claim predicate"),
                     "value": opt_str("Claim value"),
+                    "utterance": opt_str("Source text the claim comes from, e.g. what the user said (kept as evidence)"),
                     "uri": opt_str("Page to write, e.g. wiki://personal/concepts/x (page proposals)"),
                     "content": opt_str("Full page content including frontmatter (page proposals)"),
                     "domain": opt_str("Optional domain tag (e.g. stocks, projects). Entity Identity Reform: domain is a categorization tag, not part of entity identity."),

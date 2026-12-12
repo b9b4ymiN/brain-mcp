@@ -730,6 +730,19 @@ pub struct ProposalSummary {
     pub space: Option<String>,
 }
 
+/// v2 P0.5: origin of a claim proposal (see
+/// [`SemanticStore::proposal_origin`]).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ProposalOrigin {
+    pub proposal_id: Uuid,
+    pub proposer_client_id: Uuid,
+    /// Client label of the proposer (`token.<name>`, `owner`, ...).
+    pub proposer_label: Option<String>,
+    pub space: String,
+    /// `proposed` | `confirmed` | `rejected` ... (`None` if unknown).
+    pub status: Option<String>,
+}
+
 /// Human-readable evidence for the Inbox diff view (Task 5.1 "แสดง
 /// evidence/diff ก่อน commit"). `excerpt` is `None` for provenance kinds
 /// that carry no raw text (e.g. `mechanical`, or an `inference` proposed
@@ -4325,6 +4338,57 @@ impl SemanticStore {
             }
         }
         Ok(out)
+    }
+
+    /// v2 P0.5: who proposed `proposal_id`, its space and status. `None`
+    /// when no claim proposal has that id. Used to refuse a token
+    /// confirming its own proposal.
+    pub fn proposal_origin(&self, proposal_id: Uuid) -> Result<Option<ProposalOrigin>> {
+        let connection = open_connection(&self.root)?;
+        let (proposal, event_seq, _) = match resolve_proposal_by_id(
+            &connection,
+            &self.root,
+            self.marker.owner_id,
+            proposal_id,
+        ) {
+            Ok(found) => found,
+            Err(SemanticError::MissingDependency(_)) => return Ok(None),
+            Err(other) => return Err(other),
+        };
+        let seq = i64::try_from(event_seq)
+            .map_err(|_| SemanticError::CorruptLedger("event sequence overflow".to_owned()))?;
+        let event_json: Vec<u8> = connection
+            .query_row(
+                "SELECT event_json FROM events WHERE owner_id=?1 AND event_seq=?2",
+                params![self.marker.owner_id.to_string(), seq],
+                |row| row.get(0),
+            )
+            .map_err(database_error)?;
+        let envelope: EventEnvelope =
+            serde_json::from_slice(&event_json).map_err(serialization_error)?;
+        let proposer_label: Option<String> = connection
+            .query_row(
+                "SELECT label FROM clients WHERE client_id=?1",
+                [envelope.client_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        let status: Option<String> = connection
+            .query_row(
+                "SELECT status FROM proposal_status WHERE proposal_id=?1",
+                [proposal_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        Ok(Some(ProposalOrigin {
+            proposal_id,
+            proposer_client_id: envelope.client_id,
+            proposer_label,
+            space: proposal.draft.space.unwrap_or_else(default_claim_space),
+            status,
+        }))
     }
 
     /// v2 P0.3: per-space claim counts (`space → rows`), active or not.

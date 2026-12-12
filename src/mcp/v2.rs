@@ -434,6 +434,118 @@ pub fn handle_page_confirm(
     )
 }
 
+// ── claim approval by proposal_id (P0.5) ──────────────────────────────────────
+
+/// `brain_confirm {proposal_id}` for a claim proposal: refuses the token
+/// that proposed it (unless admin) and tokens without the claim's space.
+pub fn handle_claim_confirm(
+    server: &McpServer,
+    args: &Map<String, Value>,
+    proposal_id: &str,
+    decision: &str,
+) -> ToolHandlerResult {
+    let Some(store) = &server.semantic_store else {
+        return Err("unknown proposal_id".to_owned());
+    };
+    let id = uuid::Uuid::parse_str(proposal_id).map_err(|_| "unknown proposal_id".to_owned())?;
+    let origin = store
+        .proposal_origin(id)
+        .map_err(|e| format!("{e}"))?
+        .ok_or_else(|| "unknown proposal_id".to_owned())?;
+    server.require_space(&origin.space)?;
+    if origin.status.as_deref() != Some("proposed") {
+        return Err(format!(
+            "proposal {proposal_id} is no longer pending ({})",
+            origin.status.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let ctx = server.brain_context(store)?;
+    if origin.proposer_client_id == ctx.client_id() && !server.access().is_admin() {
+        return Err("cannot approve your own proposal (only an admin may)".to_owned());
+    }
+    let operation_id =
+        arg_str(args, "operation_id").unwrap_or_else(|| format!("{decision}:{proposal_id}"));
+    let payload = if decision == "reject" {
+        let outcome = store
+            .reject_by_proposal_id(
+                &ctx,
+                crate::semantic::RejectByProposalIdCommand {
+                    operation_id,
+                    proposal_id: id,
+                },
+            )
+            .map_err(|e| format!("{e}"))?;
+        serde_json::json!({
+            "event_seq": outcome.event.event_seq,
+            "proposal_id": id,
+            "space": origin.space,
+            "status": "rejected",
+        })
+    } else {
+        let outcome = store
+            .confirm_by_proposal_id(
+                &ctx,
+                crate::semantic::ConfirmByProposalIdCommand {
+                    operation_id,
+                    proposal_id: id,
+                },
+            )
+            .map_err(|e| format!("{e}"))?;
+        serde_json::json!({
+            "event_seq": outcome.event.event_seq,
+            "claim_id": outcome.generated.claim_id,
+            "proposal_id": id,
+            "space": origin.space,
+            "proposed_by": origin.proposer_label,
+            "status": "confirmed",
+        })
+    };
+    ok_text(serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?)
+}
+
+/// `brain_confirm {}`: pending page and claim proposals in the spaces the
+/// caller may read, so an approver can find what waits.
+pub fn handle_pending_list(server: &McpServer) -> ToolHandlerResult {
+    let mut pages = Vec::new();
+    if let Some(inbox) = &server.page_inbox {
+        for p in inbox.list_pending().map_err(|e| format!("{e}"))? {
+            if server.access().can_use_space(&p.space) {
+                pages.push(serde_json::json!({
+                    "proposal_id": p.proposal_id,
+                    "kind": "page",
+                    "uri": p.uri,
+                    "space": p.space,
+                    "proposed_by": p.proposer,
+                    "reason": p.reason,
+                    "created_at": p.created_at,
+                }));
+            }
+        }
+    }
+    let mut claims = Vec::new();
+    if let Some(store) = &server.semantic_store {
+        for c in store.list_pending_proposals().map_err(|e| format!("{e}"))? {
+            let space = c
+                .space
+                .clone()
+                .unwrap_or_else(|| crate::semantic::DEFAULT_CLAIM_SPACE.to_owned());
+            if server.access().can_use_space(&space) {
+                claims.push(serde_json::json!({
+                    "proposal_id": c.proposal_id,
+                    "kind": "claim",
+                    "subject": c.subject,
+                    "predicate": c.predicate,
+                    "value": c.value,
+                    "space": space,
+                    "submitted_at": c.submitted_at,
+                }));
+            }
+        }
+    }
+    let payload = serde_json::json!({"pages": pages, "claims": claims});
+    ok_text(serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
