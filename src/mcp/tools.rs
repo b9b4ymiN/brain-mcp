@@ -565,12 +565,15 @@ pub fn tool_list() -> Vec<Tool> {
         ),
         Tool::new(
             "brain_recall",
-            "Search everything you may read in one call: wiki pages and confirmed claims across your spaces, merged by rank. Start here.",
+            "Search everything you may read in one call: wiki pages and confirmed claims across your spaces, merged by rank, Thai and English. Results carry a snippet, source, space and valid time; read one in full with brain_get. Start here.",
             schema(
                 json!({
                     "query": str_prop("What to look for"),
                     "spaces": {"type": "array", "items": {"type": "string"}, "description": "Limit to these spaces (default: every space you may read)"},
                     "top_k": opt_int("Max results (default 10, max 50)"),
+                    "as_of": opt_str("Only claims valid at this time, RFC 3339 (default: now)"),
+                    "history": {"type": "boolean", "description": "Also return claims outside their valid time, marked valid_now=false (default false)"},
+                    "expand": {"type": "boolean", "description": "Add pages that link to the top page hits (default true)"},
                 }),
                 &["query"],
             ),

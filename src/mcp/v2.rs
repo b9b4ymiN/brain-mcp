@@ -242,12 +242,28 @@ fn requested_spaces(args: &Map<String, Value>) -> Option<Vec<String>> {
     }
 }
 
+/// Weight of the graph list in the fusion: a page reached by one link hop
+/// from a direct hit counts half as much as a direct hit at the same rank.
+const GRAPH_WEIGHT: f64 = 0.5;
+/// Direct page hits whose backlinks are expanded.
+const GRAPH_SEEDS: usize = 3;
+
 /// Handle `brain_recall` — one read over pages and confirmed claims in the
-/// spaces the caller may read (v2 P0.2 baseline; P1 replaces the ranking).
+/// spaces the caller may read (v2 P1.4).
 ///
-/// Pages: BM25 search in each space's wiki. Claims: FTS5 search over
-/// confirmed claims, kept only when their space is readable. The lists are
-/// merged with reciprocal-rank fusion so neither score scale dominates.
+/// Pipeline (design doc P1.4):
+/// 1. scope: spaces the token may read, narrowed by `spaces`
+/// 2. lexical: BM25 over each space's pages (Thai bigram tokenizer, P1.2)
+///    and FTS5 over confirmed claims (P1.3)
+/// 3. vector: not used (P1.8 decides)
+/// 4. fuse the lists with reciprocal-rank fusion (k = 60)
+/// 5. expand 1 hop: pages that link to the top direct page hits join as a
+///    third, half-weight list (`expand: false` turns it off)
+/// 6. filter: claims must be valid at `as_of` (default now) unless
+///    `history: true`; superseded and retracted claims never appear
+/// 7. return top-k with snippet, source, space and valid time; read the
+///    full item with `brain_get`
+///
 /// Spaces the caller does not hold are never searched (they contribute
 /// zero results), whether or not they were requested.
 pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
@@ -256,6 +272,14 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
         return Err("query must not be empty".to_owned());
     }
     let top_k = arg_usize(args, "top_k").unwrap_or(10).clamp(1, 50);
+    let history = args.get("history").and_then(Value::as_bool).unwrap_or(false);
+    let expand = args.get("expand").and_then(Value::as_bool).unwrap_or(true);
+    let as_of = match arg_str(args, "as_of") {
+        Some(t) => chrono::DateTime::parse_from_rfc3339(&t)
+            .map_err(|e| format!("as_of must be RFC 3339 (e.g. 2026-12-12T00:00:00Z): {e}"))?
+            .with_timezone(&chrono::Utc),
+        None => chrono::Utc::now(),
+    };
     let readable = server.readable_spaces();
     let spaces: Vec<String> = match requested_spaces(args) {
         Some(wanted) => readable
@@ -266,13 +290,15 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
         None => readable.clone(),
     };
 
-    // (key, rrf score, item)
+    // key -> (fused score, item)
     let mut fused: BTreeMap<String, (f64, Value)> = BTreeMap::new();
-    let mut add = |key: String, rank: usize, item: Value| {
+    let mut add = |key: String, rank: usize, weight: f64, item: Value| {
         let entry = fused.entry(key).or_insert((0.0, item));
-        entry.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
+        entry.0 += weight / (RRF_K + rank as f64 + 1.0);
     };
 
+    // (space, wiki, slug, uri) of direct page hits, best first, for expansion
+    let mut seeds: Vec<(f64, String, String, String, String)> = Vec::new();
     for space in &spaces {
         let Some(wiki) = server.wiki_of_space(space) else {
             continue;
@@ -294,18 +320,47 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
             continue;
         };
         for (rank, page) in result.results.iter().enumerate() {
+            seeds.push((
+                f64::from(page.score),
+                space.clone(),
+                wiki.clone(),
+                page.slug.clone(),
+                page.uri.clone(),
+            ));
             add(
                 format!("page:{}", page.uri),
                 rank,
-                serde_json::json!({
-                    "kind": "page",
-                    "space": space,
-                    "uri": page.uri,
-                    "title": page.title,
-                    "summary": page.summary,
-                    "excerpt": page.excerpt,
-                }),
+                1.0,
+                page_item(space, page),
             );
+        }
+    }
+
+    if expand && !seeds.is_empty() {
+        seeds.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let engine = server.engine();
+        let mut rank = 0usize;
+        for (_, space, wiki, slug, uri) in seeds.iter().take(GRAPH_SEEDS) {
+            let Ok(links) = crate::ops::backlinks_for(&engine, wiki, slug) else {
+                continue;
+            };
+            for link in links {
+                let link_uri = format!("wiki://{wiki}/{}", link.slug);
+                add(
+                    format!("page:{link_uri}"),
+                    rank,
+                    GRAPH_WEIGHT,
+                    serde_json::json!({
+                        "kind": "page",
+                        "space": space,
+                        "uri": link_uri,
+                        "title": link.title,
+                        "source": {"type": "page", "uri": link_uri},
+                        "via": {"links_to": uri},
+                    }),
+                );
+                rank += 1;
+            }
         }
     }
 
@@ -320,24 +375,21 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
                 Some(granted.into_iter().filter(|s| wanted.contains(s)).collect())
             }
         };
+        // Fetch extra so the valid-time filter does not starve the list.
         let hits = store
-            .search_claims_in_spaces(&query, None, claim_spaces.as_deref(), top_k)
+            .search_claims_in_spaces(&query, None, claim_spaces.as_deref(), top_k * 3)
             .map_err(|e| format!("{e}"))?;
         let mut rank = 0usize;
         for hit in &hits {
-            let space = hit.space.clone();
+            let valid = hit.valid_at(as_of);
+            if !valid && !history {
+                continue;
+            }
             add(
                 format!("claim:{}", hit.claim_id),
                 rank,
-                serde_json::json!({
-                    "kind": "claim",
-                    "space": space,
-                    "claim_id": hit.claim_id,
-                    "subject": hit.subject,
-                    "predicate": hit.predicate,
-                    "value": hit.value,
-                    "domain": hit.domain,
-                }),
+                1.0,
+                claim_item(hit, valid),
             );
             rank += 1;
             if rank >= top_k {
@@ -359,11 +411,47 @@ pub fn handle_brain_recall(server: &McpServer, args: &Map<String, Value>) -> Too
     let payload = serde_json::json!({
         "query": query,
         "spaces": spaces,
+        "as_of": as_of.to_rfc3339(),
+        "history": history,
         "count": results.len(),
         "results": results,
     });
     let s = serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?;
     ok_text(s)
+}
+
+fn page_item(space: &str, page: &crate::search::PageRef) -> Value {
+    serde_json::json!({
+        "kind": "page",
+        "space": space,
+        "uri": page.uri,
+        "title": page.title,
+        "summary": page.summary,
+        "snippet": page.excerpt.as_deref().or(page.summary.as_deref()).unwrap_or(""),
+        "excerpt": page.excerpt,
+        "source": {"type": "page", "uri": page.uri},
+    })
+}
+
+fn claim_item(hit: &crate::semantic::ClaimSearchHit, valid: bool) -> Value {
+    let value_text = match &hit.value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    serde_json::json!({
+        "kind": "claim",
+        "space": hit.space,
+        "claim_id": hit.claim_id,
+        "subject": hit.subject,
+        "predicate": hit.predicate,
+        "value": hit.value,
+        "domain": hit.domain,
+        "snippet": format!("{} {} {}", hit.subject, hit.predicate, value_text),
+        "source": {"type": "claim", "claim_id": hit.claim_id},
+        "valid_from": hit.valid_from,
+        "valid_to": hit.valid_to,
+        "valid_now": valid,
+    })
 }
 
 // ── page proposals (P0.4) ─────────────────────────────────────────────────────

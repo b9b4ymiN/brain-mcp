@@ -414,6 +414,20 @@ pub struct ClaimSearchHit {
     pub space: String,
     /// BM25 relevance score (lower = more relevant; FTS5 returns negatives).
     pub score: f64,
+    /// v2 P1.4: start of the claim's valid time, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<DateTime<Utc>>,
+    /// v2 P1.4: end (exclusive) of the claim's valid time, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<DateTime<Utc>>,
+}
+
+impl ClaimSearchHit {
+    /// True when the claim is valid at `at`: `valid_from <= at < valid_to`,
+    /// an open bound always passing.
+    pub fn valid_at(&self, at: DateTime<Utc>) -> bool {
+        self.valid_from.is_none_or(|f| f <= at) && self.valid_to.is_none_or(|t| at < t)
+    }
 }
 
 /// Space assigned to claims that carry none (v2 P0.3).
@@ -4461,6 +4475,8 @@ impl SemanticStore {
                 domain: domain_val,
                 space,
                 score,
+                valid_from: object.claim.valid_from,
+                valid_to: object.claim.valid_to,
             });
         }
         Ok(hits)
