@@ -939,6 +939,10 @@ fn default_search_status() -> std::collections::HashMap<String, f32> {
         ("draft".into(), 0.8),
         ("archived".into(), 0.3),
         ("unknown".into(), 0.9),
+        // v2 P2.1: procedure lifecycle.
+        ("verified".into(), 1.2),
+        ("needs_review".into(), 0.6),
+        ("deprecated".into(), 0.2),
     ]
     .into_iter()
     .collect()

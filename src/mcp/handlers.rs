@@ -1507,6 +1507,10 @@ pub fn handle_brain_propose(server: &McpServer, args: &Map<String, Value>) -> To
     if arg_str(args, "kind").as_deref() == Some("session_summary") {
         return super::v2::handle_session_summary(server, args);
     }
+    // v2 P2.1: a reported run of a procedure page.
+    if arg_str(args, "kind").as_deref() == Some("procedure_run") {
+        return super::v2::handle_procedure_run(server, args);
+    }
     // v2 P0.4: `uri` (+ `content`) makes this a page proposal.
     if args.contains_key("uri") {
         return super::v2::handle_page_propose(server, args);

@@ -527,6 +527,93 @@ pub fn handle_session_summary(server: &McpServer, args: &Map<String, Value>) -> 
     }
 }
 
+/// `brain_propose {kind: "procedure_run", uri, outcome, note?}` (v2 P2.1):
+/// record one run of a procedure page and, when the runs call for it,
+/// queue a promotion or demotion proposal. See [`crate::procedures`].
+/// `space` and `wiki` were resolved and checked by [`prepare_args`].
+pub fn handle_procedure_run(server: &McpServer, args: &Map<String, Value>) -> ToolHandlerResult {
+    use crate::procedures as pr;
+    let Some(inbox) = &server.page_inbox else {
+        return Err("procedure runs need the page inbox (not enabled on this server)".to_owned());
+    };
+    let uri = arg_str_req(args, "uri")?;
+    let wiki = arg_str_req(args, "wiki")?;
+    let space = arg_str_req(args, "space")?;
+    server.require_space(&space)?;
+    let outcome = arg_str_req(args, "outcome")?.trim().to_ascii_lowercase();
+    if outcome != "pass" && outcome != "fail" {
+        return Err(format!("outcome must be \"pass\" or \"fail\", not '{outcome}'"));
+    }
+    let note = arg_str(args, "note").filter(|n| !n.trim().is_empty());
+    if let Some(n) = &note
+        && n.len() > pr::MAX_NOTE_BYTES
+    {
+        return Err(format!(
+            "note is {} bytes; the limit is {}",
+            n.len(),
+            pr::MAX_NOTE_BYTES
+        ));
+    }
+    let note = note.map(|n| crate::session_summary::redact(&n).0);
+    let current = crate::page_inbox::current_page(&server.manager, &uri, &wiki)
+        .ok_or_else(|| format!("no page {uri}"))?;
+    if crate::page_inbox::page_type(&current).as_deref() != Some("procedure") {
+        return Err(format!("{uri} is not a procedure page (type: procedure)"));
+    }
+    let label = server.access().label();
+    let counted = inbox
+        .record_procedure_run(&label, &space, &wiki, &uri, &outcome, note.as_deref())
+        .map_err(|e| format!("{e}"))?;
+    let stats = inbox.procedure_stats(&uri).map_err(|e| format!("{e}"))?;
+    let status = pr::page_status(&current).unwrap_or_else(|| "draft".to_owned());
+    let threshold = pr::promote_at();
+    let pending = inbox.has_pending(&uri).map_err(|e| format!("{e}"))?;
+
+    let proposal = if pending {
+        None
+    } else if outcome == "pass" && status != "verified" && stats.passes_since_last_fail >= threshold {
+        Some((
+            pr::promoted_content(&current, stats.passes_since_last_fail, stats.last_pass.as_deref()),
+            pr::PROMOTE_REASON,
+        ))
+    } else if outcome == "fail" && status == "verified" && counted {
+        Some((
+            pr::demoted_content(&current, stats.failures, stats.last_fail.as_deref()),
+            pr::DEMOTE_REASON,
+        ))
+    } else {
+        None
+    };
+    let proposal_id = match proposal {
+        Some((content, reason)) => {
+            let base = {
+                use sha2::Digest;
+                hex::encode(sha2::Sha256::digest(current.as_bytes()))
+            };
+            let p = inbox
+                .insert_proposal(&label, &space, &wiki, &uri, &content, Some(&base), reason)
+                .map_err(|e| format!("{e}"))?;
+            Some((p.proposal_id, reason))
+        }
+        None => None,
+    };
+    let payload = serde_json::json!({
+        "status": "recorded",
+        "uri": uri,
+        "space": space,
+        "outcome": outcome,
+        "counted": counted,
+        "page_status": status,
+        "passes_since_last_fail": stats.passes_since_last_fail,
+        "promote_at": threshold,
+        "failures": stats.failures,
+        "pending_proposal": pending,
+        "proposal_id": proposal_id.as_ref().map(|(id, _)| id),
+        "proposal_reason": proposal_id.as_ref().map(|(_, r)| *r),
+    });
+    ok_text(serde_json::to_string_pretty(&payload).map_err(|e| format!("{e}"))?)
+}
+
 /// Frontmatter-only page for `brain_propose {uri, type?, title?}` without
 /// `content` (replaces `wiki_content_new` for agents, which wrote to disk
 /// without the write policy).

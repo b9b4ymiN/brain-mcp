@@ -107,6 +107,18 @@ pub struct PageAuditEntry {
     pub commit_sha: Option<String>,
 }
 
+/// Run counts for one procedure page (v2 P2.1). Each row is one
+/// (token, UTC day, outcome).
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct ProcedureStats {
+    /// Passing runs recorded after the latest failure.
+    pub passes_since_last_fail: usize,
+    pub passes: usize,
+    pub failures: usize,
+    pub last_pass: Option<String>,
+    pub last_fail: Option<String>,
+}
+
 /// The page inbox + audit log.
 pub struct PageInbox {
     path: PathBuf,
@@ -159,7 +171,20 @@ impl PageInbox {
                uri TEXT NOT NULL,
                proposal_id TEXT,
                commit_sha TEXT
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS procedure_runs(
+               seq INTEGER PRIMARY KEY AUTOINCREMENT,
+               at TEXT NOT NULL,
+               day TEXT NOT NULL,
+               actor TEXT NOT NULL,
+               space TEXT NOT NULL,
+               wiki TEXT NOT NULL,
+               uri TEXT NOT NULL,
+               outcome TEXT NOT NULL,
+               note TEXT,
+               UNIQUE(uri, actor, day, outcome)
+             );
+             CREATE INDEX IF NOT EXISTS procedure_runs_uri ON procedure_runs(uri);",
         )?;
         // A crash between claiming a proposal and recording the decision
         // leaves it `applying`. Put it back to `proposed`: if the write did
@@ -192,7 +217,7 @@ impl PageInbox {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert_proposal(
+    pub(crate) fn insert_proposal(
         &self,
         proposer: &str,
         space: &str,
@@ -268,6 +293,83 @@ impl PageInbox {
         Ok(Ok(self
             .get(&id)?
             .ok_or_else(|| anyhow!("page proposal {id} vanished after insert"))?))
+    }
+
+    /// Record one run of a procedure (v2 P2.1). One `pass` and one `fail`
+    /// per (page, token, UTC day) count; a repeat returns `false` and is not
+    /// stored again, so one token cannot reach the promotion count in a day.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_procedure_run(
+        &self,
+        actor: &str,
+        space: &str,
+        wiki: &str,
+        uri: &str,
+        outcome: &str,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        let _guard = self.lock.lock();
+        let now = Utc::now();
+        let n = self.conn()?.execute(
+            "INSERT OR IGNORE INTO procedure_runs(at,day,actor,space,wiki,uri,outcome,note)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                now.to_rfc3339(),
+                now.format("%Y-%m-%d").to_string(),
+                actor,
+                space,
+                wiki,
+                uri,
+                outcome,
+                note
+            ],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Run counts for one procedure page.
+    pub fn procedure_stats(&self, uri: &str) -> Result<ProcedureStats> {
+        let conn = self.conn()?;
+        let last_fail: Option<String> = conn.query_row(
+            "SELECT MAX(at) FROM procedure_runs WHERE uri=?1 AND outcome='fail'",
+            [uri],
+            |r| r.get(0),
+        )?;
+        let last_pass: Option<String> = conn.query_row(
+            "SELECT MAX(at) FROM procedure_runs WHERE uri=?1 AND outcome='pass'",
+            [uri],
+            |r| r.get(0),
+        )?;
+        let count = |sql: &str, since: Option<&str>| -> Result<usize> {
+            let n: i64 = conn.query_row(sql, params![uri, since.unwrap_or("")], |r| r.get(0))?;
+            Ok(n as usize)
+        };
+        Ok(ProcedureStats {
+            passes_since_last_fail: count(
+                "SELECT COUNT(*) FROM procedure_runs WHERE uri=?1 AND outcome='pass' AND at>?2",
+                last_fail.as_deref(),
+            )?,
+            passes: count(
+                "SELECT COUNT(*) FROM procedure_runs WHERE uri=?1 AND outcome='pass' AND at>?2",
+                None,
+            )?,
+            failures: count(
+                "SELECT COUNT(*) FROM procedure_runs WHERE uri=?1 AND outcome='fail' AND at>?2",
+                None,
+            )?,
+            last_pass,
+            last_fail,
+        })
+    }
+
+    /// True when a pending proposal for `uri` exists.
+    pub fn has_pending(&self, uri: &str) -> Result<bool> {
+        let n: i64 = self.conn()?.query_row(
+            "SELECT COUNT(*) FROM page_proposals WHERE uri=?1 AND status IN ('proposed','applying')",
+            [uri],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// Record a write that happened without a proposal (auto-pass).
