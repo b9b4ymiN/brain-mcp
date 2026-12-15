@@ -113,6 +113,57 @@ fn create_rerun_same_name_skips() {
 }
 
 #[test]
+fn create_inits_git_for_a_wiki_listed_in_config_before_it_exists() {
+    // examples/config.docker.toml lists `[[wikis]] brain` before the folder
+    // exists. `spaces create` must still leave a Git repo behind.
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("brain");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"brain\"\n\n[[wikis]]\nname = \"brain\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    assert!(!wiki_path.exists(), "the wiki folder does not exist yet");
+
+    let report = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+
+    assert!(wiki_path.join(".git").exists(), "git repo created");
+    assert!(report.created, "folder reported as created");
+    assert!(report.committed, "initial commit made");
+    assert!(!report.registered, "already in the config");
+
+    // A second run finds the repo and makes no new commit.
+    let again = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+    assert!(!again.created && !again.committed && !again.registered);
+}
+
+#[test]
+fn create_set_default_applies_to_a_wiki_already_in_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("work");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"other\"\n\n[[wikis]]\nname = \"work\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    spaces::create(&wiki_path, "work", None, false, true, &cfg, None).unwrap();
+
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("default_wiki = \"work\""), "{text}");
+}
+
+#[test]
 fn create_rerun_different_name_errors_without_force() {
     let dir = tempfile::tempdir().unwrap();
     let wiki_path = dir.path().join("research");
@@ -675,5 +726,174 @@ fn register_existing_no_prior_toml_creates_wiki_toml() {
             .next()
             .is_some(),
         "schemas/ must contain default schema files"
+    );
+}
+
+#[test]
+fn create_for_a_wiki_already_in_config_makes_the_logs_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("brain");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"brain\"\n\n[[wikis]]\nname = \"brain\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let logs = cfg.parent().unwrap().join("logs");
+    assert!(!logs.exists());
+
+    spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+
+    assert!(logs.is_dir(), "logs dir created next to the config");
+}
+
+#[test]
+fn spaces_create_set_default_updates_the_running_engine() {
+    use llm_wiki::engine::WikiEngine;
+    use llm_wiki::ops;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_path(dir.path());
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    spaces::create(&first, "first", None, false, true, &cfg, None).unwrap();
+    spaces::create(&second, "second", None, false, false, &cfg, None).unwrap();
+
+    let engine = WikiEngine::build(&cfg).unwrap();
+    assert_eq!(engine.state.read().default_wiki_name(), "first");
+
+    // Re-run create on the wiki that is already in the config, asking for it
+    // to become the default.
+    ops::spaces_create(
+        &second,
+        "second",
+        None,
+        false,
+        true,
+        &cfg,
+        Some(&engine),
+        None,
+    )
+    .unwrap();
+    assert_eq!(engine.state.read().default_wiki_name(), "second");
+
+    // A brand-new wiki with --set-default becomes the running default too.
+    let third = dir.path().join("third");
+    ops::spaces_create(
+        &third,
+        "third",
+        None,
+        false,
+        true,
+        &cfg,
+        Some(&engine),
+        None,
+    )
+    .unwrap();
+    assert_eq!(engine.state.read().default_wiki_name(), "third");
+}
+
+#[test]
+fn create_retries_the_first_commit_when_git_exists_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("brain");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"brain\"\n\n[[wikis]]\nname = \"brain\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    // An earlier run left `.git` behind but no commit.
+    std::fs::create_dir_all(&wiki_path).unwrap();
+    llm_wiki::git::init_repo(&wiki_path).unwrap();
+    assert!(llm_wiki::git::current_head(&wiki_path).is_none());
+
+    let report = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+
+    assert!(report.committed, "first commit made on re-run");
+    assert!(llm_wiki::git::current_head(&wiki_path).is_some());
+}
+
+#[test]
+fn create_rerun_treats_a_failed_first_commit_like_a_fresh_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let wiki_path = dir.path().join("brain");
+    let cfg = config_path(dir.path());
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[global]\ndefault_wiki = \"brain\"\n\n[[wikis]]\nname = \"brain\"\npath = {:?}\n",
+            wiki_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&wiki_path).unwrap();
+    llm_wiki::git::init_repo(&wiki_path).unwrap();
+    // A stale index lock makes the first commit fail.
+    let lock = wiki_path.join(".git").join("index.lock");
+    std::fs::write(&lock, b"").unwrap();
+
+    let report = spaces::create(&wiki_path, "brain", None, false, true, &cfg, None)
+        .expect("a failed first commit does not fail create");
+    assert!(!report.committed);
+    assert!(llm_wiki::git::current_head(&wiki_path).is_none());
+
+    // Once the lock is gone, the next run makes the commit.
+    let _ = std::fs::remove_file(&lock);
+    let report = spaces::create(&wiki_path, "brain", None, false, false, &cfg, None).unwrap();
+    assert!(report.committed);
+    assert!(llm_wiki::git::current_head(&wiki_path).is_some());
+}
+
+#[test]
+fn spaces_create_mounts_an_unmounted_listed_wiki_before_set_default() {
+    use llm_wiki::engine::WikiEngine;
+    use llm_wiki::ops;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_path(dir.path());
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    spaces::create(&first, "first", None, false, true, &cfg, None).unwrap();
+    spaces::create(&second, "second", Some("kept"), false, false, &cfg, None).unwrap();
+
+    let engine = WikiEngine::build(&cfg).unwrap();
+    engine.unmount_wiki("second").unwrap();
+    assert!(!engine.state.read().spaces.contains_key("second"));
+
+    ops::spaces_create(
+        &second,
+        "second",
+        None,
+        false,
+        true,
+        &cfg,
+        Some(&engine),
+        None,
+    )
+    .unwrap();
+
+    let state = engine.state.read();
+    assert!(state.spaces.contains_key("second"), "mounted again");
+    assert_eq!(state.default_wiki_name(), "second");
+    let entry = state
+        .config
+        .wikis
+        .iter()
+        .find(|w| w.name == "second")
+        .unwrap();
+    assert_eq!(
+        entry.description.as_deref(),
+        Some("kept"),
+        "saved entry reused"
     );
 }

@@ -1,0 +1,29 @@
+sequenceDiagram
+  accTitle: Session-end summary from Claude Code
+  accDescr: When a Claude Code session ends, a hook script sends a short summary with brain_propose. The server applies the daily cap and the secret filter and holds the summary in the Inbox. Nothing reaches the wiki until someone approves it.
+
+  autonumber
+  participant CC as Claude Code
+  participant Hook as Hook script
+  participant MCP as brain-mcp /mcp
+  participant Inbox as Inbox
+  actor Owner
+  participant Wiki as Wiki (Git)
+
+  CC->>Hook: SessionEnd hook JSON
+  Hook->>Hook: first prompt + last reply, 1,500 chars max
+  Hook->>+MCP: brain_propose kind=session_summary
+  alt daily cap reached
+    MCP-->>Hook: refused, daily cap reached
+  else under the cap
+    MCP->>MCP: remove secrets (keys, tokens, emails)
+    MCP->>Inbox: proposal sessions/time-id
+    MCP-->>-Hook: proposal id + what was redacted
+  end
+  Hook-->>CC: always exit 0
+  Owner->>Inbox: review (Console or brain_confirm)
+  alt approve
+    Inbox->>Wiki: commit page
+  else reject
+    Inbox->>Inbox: drop, wiki unchanged
+  end

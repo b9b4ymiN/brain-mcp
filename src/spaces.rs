@@ -82,12 +82,34 @@ pub fn create(
         if existing.name == name {
             ensure_structure(&path, name, description, wiki_root)?;
             crate::web::install_hugo_site(&path, name, wiki_root, false)?;
+            // A wiki listed in the config before it existed on disk (the
+            // shipped examples/config.docker.toml does this) has no Git
+            // repo yet, and every page write needs one.
+            if !path.join(".git").exists() {
+                git::init_repo(&path)?;
+            }
+            // Make the first commit if there is none yet, also when an
+            // earlier run created `.git` but its commit failed. A failed
+            // commit is treated as on a fresh create: `committed` stays
+            // false and the next run tries again.
+            if git::current_head(&path).is_none() {
+                match git::commit(&path, &format!("create: {name}")) {
+                    Ok(hash) => committed = !hash.is_empty(),
+                    Err(e) => {
+                        tracing::warn!(wiki = name, error = %e, "first commit failed; the next create will retry")
+                    }
+                }
+            }
+            ensure_engine_dirs(config_path)?;
+            if set_default {
+                set_default_wiki(name, config_path)?;
+            }
             return Ok(CreateReport {
                 path: path.to_string_lossy().into(),
                 name: name.into(),
-                created: false,
+                created,
                 registered: false,
-                committed: false,
+                committed,
             });
         } else if !force {
             bail!(
@@ -107,6 +129,9 @@ pub fn create(
 
     // Initial commit
     let commit_result = git::commit(&path, &format!("create: {name}"));
+    if let Err(ref e) = commit_result {
+        tracing::warn!(wiki = name, error = %e, "first commit failed; the next create will retry");
+    }
     if let Ok(ref hash) = commit_result
         && !hash.is_empty()
     {
@@ -122,13 +147,7 @@ pub fn create(
     };
     register(entry, force, config_path)?;
 
-    // Ensure global engine directories exist
-    if let Some(wiki_dir) = config_path.parent() {
-        let logs_dir = wiki_dir.join("logs");
-        if !logs_dir.exists() {
-            std::fs::create_dir_all(&logs_dir)?;
-        }
-    }
+    ensure_engine_dirs(config_path)?;
 
     if set_default {
         set_default_wiki(name, config_path)?;
@@ -141,6 +160,17 @@ pub fn create(
         registered: true,
         committed,
     })
+}
+
+/// Ensure the global engine directories next to the config file exist.
+fn ensure_engine_dirs(config_path: &Path) -> Result<()> {
+    if let Some(wiki_dir) = config_path.parent() {
+        let logs_dir = wiki_dir.join("logs");
+        if !logs_dir.exists() {
+            std::fs::create_dir_all(&logs_dir)?;
+        }
+    }
+    Ok(())
 }
 
 /// Register an existing wiki repository without creating files.

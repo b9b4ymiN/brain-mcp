@@ -1,0 +1,6 @@
+block-beta
+  columns 3
+  p[("Pages<br>Markdown files in Git")] f[("Facts<br>SQLite ledger")] i[("Search index<br>Tantivy, one per wiki")]
+  pk["Keeps<br>notes, research, runbooks, profile and procedure pages"] fk["Keeps<br>short facts: subject · predicate · value, each with its history"] ik["Keeps<br>word lists that point to pages; Thai is cut into 2-character pieces"]
+  pw["Why this way<br>you can read and edit them; Git shows every change and who made it"] fw["Why this way<br>facts change; keep every version and ask what was true on a date"] iw["Why this way<br>fast ranked search; it is only a copy of the pages"]
+  pl["If it is lost<br>restore the wiki folder from a Git remote; recovery backup does not cover it"] fl["If it is lost<br>restore an encrypted recovery backup"] il["If it is lost<br>rebuilt from the pages when the server starts, or with index rebuild"]

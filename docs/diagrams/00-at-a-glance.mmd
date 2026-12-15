@@ -1,0 +1,15 @@
+block-beta
+  columns 3
+  agents["1 · Your AI agents<br>Claude Code · Codex · Claude Desktop · claude.ai · n8n"]:3
+  gate["2 · Gate: every agent has its own token<br>the token decides which tools and which spaces it gets"]:3
+  read["3a · Read<br>search pages and facts<br>Thai works"] write["3b · Propose<br>suggest a fact or a page<br>most wait for approval"] ok["3c · Approve<br>you in the Console<br>or another trusted token"]
+  block:mem:3
+    columns 3
+    pages[("Pages<br>Markdown in Git")] facts[("Facts<br>SQLite, with time")] idx[("Search index<br>Thai-aware")]
+  end
+  agents --> gate
+  gate --> read
+  gate --> write
+  write --> ok
+  mem --> read
+  ok --> mem

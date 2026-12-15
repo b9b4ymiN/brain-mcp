@@ -28,17 +28,36 @@ pub fn spaces_create(
         wiki_root,
     )?;
 
-    // Hot reload: mount the new wiki in the running engine
-    if report.registered
-        && let Some(engine) = engine
-    {
-        let entry = WikiEntry {
-            name: name.to_string(),
-            path: report.path.clone(),
-            description: description.map(|s| s.to_string()),
-            remote: None,
-        };
-        engine.mount_wiki(&entry)?;
+    if let Some(engine) = engine {
+        // Hot reload: mount the new wiki in the running engine. A wiki that
+        // was already in the config but is not mounted is mounted now too,
+        // with or without `set_default`: everything in the config is served,
+        // and `set_default` below needs the wiki mounted.
+        let mounted = engine.state.read().spaces.contains_key(name);
+        if report.registered || !mounted {
+            // For a wiki that was already in the config, mount its saved
+            // entry so its description and remote are kept.
+            let saved = if report.registered {
+                None
+            } else {
+                config::load_global(config_path)?
+                    .wikis
+                    .into_iter()
+                    .find(|w| w.name == name)
+            };
+            let entry = saved.unwrap_or_else(|| WikiEntry {
+                name: name.to_string(),
+                path: report.path.clone(),
+                description: description.map(|s| s.to_string()),
+                remote: None,
+            });
+            engine.mount_wiki(&entry)?;
+        }
+        // `spaces::create` saved the new default in the config file; keep the
+        // running engine in step, as `spaces_set_default` does.
+        if set_default {
+            engine.set_default(name)?;
+        }
     }
 
     Ok(report)
