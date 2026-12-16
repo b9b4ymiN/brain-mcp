@@ -103,8 +103,13 @@ overwritten: a new value supersedes the old one, so `as_of` can still answer
 what was true before. Each stored object is encrypted with its own key. A hard
 purge (Console API) destroys that key and the encrypted object, and deletes
 the backups this store made that could still decrypt it; copies you made
-elsewhere are yours to delete. A purge does not yet remove the plain-text copy
-of the value kept for fact search, so it is not a full erase today. The keys
+elsewhere are yours to delete. When the object confirmed a fact, the purge
+also clears the plain-text copy of the value kept for fact search, rebuilds
+the search index and rewrites the database file (`VACUUM`, then a WAL
+checkpoint), so that text is gone from the store's files too. The value is also in the
+fact's proposal object, so name both the proposal and the confirmation object
+to erase it fully. The fact's subject, predicate and domain stay, because
+other facts and the entity model share them; only the value is erased. The keys
 sit in the same SQLite file, so this encryption is for erasing, not for
 secrecy: anyone who copies all of `data/` can read the facts. Protect the disk
 itself (for example, VM disk encryption).

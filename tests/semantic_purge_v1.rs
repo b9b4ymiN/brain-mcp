@@ -989,3 +989,230 @@ fn retention_pending_spares_a_backup_that_cannot_decrypt_the_target() {
     let fresh_backup = PathBuf::from(receipt.new_backup_path.unwrap());
     assert!(fresh_backup.exists());
 }
+
+/// Every file under `dir` (recursively), for raw byte scans.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(files_under(&path));
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn files_containing(dir: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    files_under(dir)
+        .into_iter()
+        .filter(|path| {
+            std::fs::read(path)
+                .map(|bytes| bytes.windows(needle.len()).any(|window| window == needle))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// The database files (`semantic.sqlite3` and its `-wal`/`-shm`) under
+/// `root` that contain `needle`. Encrypted objects are left out, so a short
+/// needle cannot match random ciphertext by chance.
+fn database_files_containing(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    files_containing(root, needle)
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("semantic.sqlite3"))
+        })
+        .collect()
+}
+
+/// How FTS5 writes the trigram `zeb` of the secret into an index segment:
+/// the term's length, then its bytes.
+const SECRET_TRIGRAM_TERM: &[u8] = b"\x03zeb";
+
+/// Confirms one more claim with its own subject and value, for filler.
+fn confirm_filler(store: &SemanticStore, context: &TrustedContext, tag: &str) {
+    store
+        .capture(context, capture(&format!("cap-{tag}"), tag.as_bytes()))
+        .unwrap();
+    let mut filler = draft();
+    filler.subject = format!("project:{tag}");
+    filler.value = json!({ "note": format!("ordinary value {tag}") });
+    store
+        .propose(
+            context,
+            ProposeCommand {
+                operation_id: format!("prop-{tag}"),
+                capture_operation_id: format!("cap-{tag}"),
+                draft: filler,
+            },
+        )
+        .unwrap();
+    store
+        .confirm(
+            context,
+            ConfirmCommand {
+                operation_id: format!("confirm-{tag}"),
+                proposal_operation_id: format!("prop-{tag}"),
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn hard_purge_erases_the_plain_text_search_copy_of_the_value() {
+    const SECRET: &str = "zebrafinch-7731-secret";
+    let targets_parent = tempfile::tempdir().unwrap();
+    let targets = two_targets(targets_parent.path());
+    let (parent, root, store, context) = fixture_with_targets(targets);
+    // Other claims around the purged one, so the value shares database
+    // pages with rows that stay.
+    for n in 0..20 {
+        confirm_filler(&store, &context, &format!("before-{n}"));
+    }
+    store
+        .capture(&context, capture("cap", b"evidence bytes"))
+        .unwrap();
+    let mut secret_draft = draft();
+    secret_draft.value = json!({ "note": SECRET });
+    let proposal_object_id = store
+        .propose(
+            &context,
+            ProposeCommand {
+                operation_id: "prop".to_owned(),
+                capture_operation_id: "cap".to_owned(),
+                draft: secret_draft,
+            },
+        )
+        .unwrap()
+        .event
+        .payload
+        .object_id;
+    let object_id = store
+        .confirm(
+            &context,
+            ConfirmCommand {
+                operation_id: "confirm".to_owned(),
+                proposal_operation_id: "prop".to_owned(),
+            },
+        )
+        .unwrap()
+        .event
+        .payload
+        .object_id;
+
+    for n in 0..20 {
+        confirm_filler(&store, &context, &format!("after-{n}"));
+    }
+
+    // Before the purge the value is searchable and sits in the store files
+    // as plain text (claim_status.value_flat), which is what this test is about.
+    assert_eq!(
+        store.search_claims("zebrafinch", None, 10).unwrap().len(),
+        1
+    );
+    assert!(!files_containing(&root, SECRET.as_bytes()).is_empty());
+    assert!(!database_files_containing(&root, SECRET_TRIGRAM_TERM).is_empty());
+
+    // Another process keeps the database open through the purge, as a
+    // running server would, so closing the store's own connections does not
+    // checkpoint the WAL for us.
+    let other_reader = rusqlite::Connection::open(root.join("semantic.sqlite3")).unwrap();
+    let _: i64 = other_reader
+        .query_row("SELECT COUNT(*) FROM claim_status", [], |row| row.get(0))
+        .unwrap();
+
+    let preview = store
+        .purge_preview(&[proposal_object_id.clone(), object_id.clone()])
+        .unwrap();
+    let receipt = store
+        .purge_execute(&context, "purge-op", &preview.preview_hash, &preview.nonce)
+        .unwrap();
+    assert_eq!(receipt.state, "completed");
+    // The value is in both the proposal and the confirmation object, so a
+    // full erase names both; neither can be read any more.
+    for target in [&proposal_object_id, &object_id] {
+        assert!(matches!(
+            store.object_json(target),
+            Err(SemanticError::Denied(_))
+        ));
+    }
+
+    // The value can no longer be found by search ...
+    assert!(
+        store
+            .search_claims("zebrafinch", None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    // ... and its text is gone from every file of the live store (database,
+    // WAL, objects) and from the fresh backup the purge made.
+    assert_eq!(
+        files_containing(&root, SECRET.as_bytes()),
+        Vec::<PathBuf>::new()
+    );
+    // The index segments no longer hold the value's trigrams either, live
+    // or in freed space (a delete marker alone would leave them there).
+    assert_eq!(
+        database_files_containing(&root, SECRET_TRIGRAM_TERM),
+        Vec::<PathBuf>::new()
+    );
+    // FTS5 stores the term as "0zeb"; check that form too, in case it is
+    // written uncompressed at the start of a leaf.
+    assert_eq!(
+        database_files_containing(&root, b"0zeb"),
+        Vec::<PathBuf>::new()
+    );
+    let backup = PathBuf::from(receipt.new_backup_path.unwrap());
+    assert_eq!(
+        files_containing(&backup, SECRET.as_bytes()),
+        Vec::<PathBuf>::new()
+    );
+    // A search that matches the purged claim's subject still works; the
+    // purged claim is left out rather than failing the search.
+    assert!(
+        store
+            .search_claims("project:brain", None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    // The other claims are still found by their values, before and after
+    // the purged one, so the rebuilt index still points at the right rows.
+    for tag in ["before-3", "after-17"] {
+        let hits = store
+            .search_claims(&format!("ordinary value {tag}"), None, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{tag}");
+        assert_eq!(hits[0].subject, format!("project:{tag}"));
+    }
+    // The full-text index holds none of the value's terms any more.
+    let db = rusqlite::Connection::open(root.join("semantic.sqlite3")).unwrap();
+    let in_index: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM claim_search_fts WHERE claim_search_fts MATCH '\"zebrafinch\"'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(in_index, 0);
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE temp.vocab USING fts5vocab(main, claim_search_fts, 'row')",
+    )
+    .unwrap();
+    let terms: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM temp.vocab WHERE term IN ('zeb','ebr','773','731')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(terms, 0, "trigrams of the purged value left in the index");
+    drop(db);
+    drop(parent);
+    drop(other_reader);
+}

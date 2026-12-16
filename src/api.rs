@@ -472,8 +472,9 @@ impl IntoResponse for ApiError {
 }
 
 /// Maps a [`SemanticError`] to an HTTP status + stable code, without leaking
-/// the internal message. Client-fixable inputs get 4xx; anything infrastructural
-/// collapses to a generic 500 so storage/db detail never reaches the wire.
+/// the internal message. Client-fixable inputs get 4xx; a busy database gets
+/// 503; anything else infrastructural collapses to a generic 500 so storage/db
+/// detail never reaches the wire.
 fn map_semantic_error(error: &SemanticError) -> ApiError {
     let (status, code) = match error {
         SemanticError::MissingDependency(_) | SemanticError::ObjectUnavailable(_) => {
@@ -492,7 +493,11 @@ fn map_semantic_error(error: &SemanticError) -> ApiError {
             (StatusCode::FORBIDDEN, "forbidden")
         }
         SemanticError::Disabled => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        // CorruptLedger / Io / Database / DatabaseContention / Serialization /
+        // The database stayed busy past the retry window: a temporary state,
+        // not an internal fault. Note that a purge that stops here is left
+        // part-way; the Console has no way to resume it yet.
+        SemanticError::DatabaseContention(_) => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+        // CorruptLedger / Io / Database / Serialization /
         // registry internals / marker & handle states: infrastructural — never
         // surface detail.
         other => {

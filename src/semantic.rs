@@ -4399,6 +4399,15 @@ impl SemanticStore {
                AND cs.retracted_at_event_seq IS NULL",
             ),
         };
+        // A claim whose confirmation object is purged (or denied by the
+        // purge registry while its purge runs) cannot be rehydrated, so it is
+        // left out here, before `LIMIT`, instead of failing the whole search.
+        sql.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM events e \
+               JOIN purge_denied_ids d ON d.denied_id = e.object_id \
+               WHERE e.owner_id = ? AND e.event_seq = cs.confirmed_event_seq)",
+        );
+        bind.push(rusqlite::types::Value::Text(self.marker.owner_id.to_string()));
         for word in &plan.words {
             let pattern = format!("*[^a-z0-9]{word}[^a-z0-9]*");
             sql.push_str(
@@ -5597,17 +5606,33 @@ impl SemanticStore {
         self.set_purge_state(purge_id, "live_deleted")
     }
 
-    /// Phase 1 has no wired projections (Tantivy/Petgraph/generated
-    /// Markdown land in Phase 2 Task 2.1), so there is nothing to rewrite
-    /// or rebuild yet -- but this step still performs a real absence proof
-    /// rather than a no-op: every target's on-disk ciphertext, wrapped
-    /// key, and denial record are independently re-checked. A stray
+    /// Erases the plain-text projections of every target, then proves
+    /// their absence. The one projection that holds a claim's value in
+    /// plain text is `claim_status.value_flat` and the `claim_search_fts`
+    /// index built from it (see [`Self::erase_purged_search_copies`]).
+    /// After that, every target's on-disk ciphertext, wrapped key, denial
+    /// record and search copy are independently re-checked. A stray
     /// leftover copy (e.g. from a crash before `live_deleted` completed,
     /// or a hand-restored file) fails this step closed instead of silently
-    /// advancing past it.
+    /// advancing past it. Safe to re-run after a crash: every write here
+    /// is idempotent.
     fn advance_purge_projections_cleaned(&self, purge_id: Uuid, targets: &[String]) -> Result<()> {
+        self.erase_purged_search_copies(targets)?;
         let connection = open_connection(&self.root)?;
         for target in targets {
+            let search_copies: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM claim_status WHERE value_flat<>'' AND confirmed_event_seq IN \
+                     (SELECT event_seq FROM events WHERE owner_id=?1 AND object_id=?2)",
+                    params![self.marker.owner_id.to_string(), target],
+                    |row| row.get(0),
+                )
+                .map_err(database_error)?;
+            if search_copies != 0 {
+                return Err(SemanticError::CorruptLedger(format!(
+                    "absence proof failed: search copy of {target} still exists"
+                )));
+            }
             let path = object_path(&self.root, target)?;
             if path.exists() {
                 return Err(SemanticError::CorruptLedger(format!(
@@ -5643,6 +5668,90 @@ impl SemanticStore {
         }
         drop(connection);
         self.set_purge_state(purge_id, "projections_cleaned")
+    }
+
+    /// Clears the plain-text search copy (`claim_status.value_flat`) of
+    /// every claim confirmed by a target object, and makes sure the text
+    /// does not survive on disk:
+    ///
+    /// * the `claim_status_au` trigger marks the old terms deleted in
+    ///   `claim_search_fts`, and a `rebuild` rewrites the index so the
+    ///   value's terms are no longer in its segments;
+    /// * `VACUUM` rewrites the database file. Earlier writes (page splits,
+    ///   updates) can leave old copies of the value in free pages or in the
+    ///   unused space of live pages. Clearing the column alone does not
+    ///   reach those, and `secure_delete` would only zero what this one
+    ///   connection frees;
+    /// * `VACUUM` may renumber the implicit rowids of `claim_status`, which
+    ///   the external-content index keys on, so the index is rebuilt again
+    ///   from the table and then checked with `integrity-check`;
+    /// * a `TRUNCATE` checkpoint copies the rewritten pages from the WAL
+    ///   into the database file and empties the WAL. Until then the old
+    ///   pages, value included, are still in the database file while any
+    ///   other connection keeps it open.
+    ///
+    /// Subject, predicate and domain stay: they are what other claims and
+    /// the entity model share. Only the value is erased.
+    fn erase_purged_search_copies(&self, targets: &[String]) -> Result<()> {
+        let _maintenance = self.coordinator.maintenance.write();
+        let mut connection = open_connection(&self.root)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        for target in targets {
+            transaction
+                .execute(
+                    "UPDATE claim_status SET value_flat='' WHERE value_flat<>'' AND confirmed_event_seq IN \
+                     (SELECT event_seq FROM events WHERE owner_id=?1 AND object_id=?2)",
+                    params![self.marker.owner_id.to_string(), target],
+                )
+                .map_err(database_error)?;
+        }
+        // The update trigger only adds delete markers; the old index
+        // segments keep the value's terms until a rebuild rewrites them.
+        // Rebuild before VACUUM so the freed segments are compacted away.
+        transaction
+            .execute("INSERT INTO claim_search_fts(claim_search_fts) VALUES('rebuild')", [])
+            .map_err(database_error)?;
+        transaction.commit().map_err(database_error)?;
+        connection
+            .execute_batch("VACUUM;")
+            .map_err(database_error)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        transaction
+            .execute("INSERT INTO claim_search_fts(claim_search_fts) VALUES('rebuild')", [])
+            .map_err(database_error)?;
+        transaction
+            .execute(
+                "INSERT INTO claim_search_fts(claim_search_fts, rank) VALUES('integrity-check', 1)",
+                [],
+            )
+            .map_err(database_error)?;
+        transaction.commit().map_err(database_error)?;
+        // A reader in another connection can hold the WAL for a moment;
+        // retry for a while before giving up, as `mutate` does.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut backoff = Duration::from_millis(5);
+        let busy = loop {
+            let busy: i64 = connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .map_err(database_error)?;
+            if busy == 0 || Instant::now() >= deadline {
+                break busy;
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_millis(100));
+        };
+        if busy != 0 {
+            // Another connection kept the WAL in use. The saga stays at
+            // `live_deleted`; resuming the purge runs this step again.
+            return Err(SemanticError::DatabaseContention(
+                "purge could not empty the WAL; resume the purge to retry".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Invalidates (deletes) every backup this store made whose OWN
