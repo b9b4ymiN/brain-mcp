@@ -3637,6 +3637,10 @@ impl SemanticStore {
                     |row| row.get(0),
                 )
                 .map_err(database_error)?;
+            if object_is_purged(&connection, &object_id)? {
+                // Purged: left out of the list rather than failing it.
+                continue;
+            }
             let object: ConfirmationObject =
                 serde_json::from_slice(&decrypt_object(&connection, &self.root, &object_id)?)
                     .map_err(serialization_error)?;
@@ -4285,6 +4289,10 @@ impl SemanticStore {
                     |row| row.get(0),
                 )
                 .map_err(database_error)?;
+            if object_is_purged(connection, &object_id)? {
+                // Purged: left out of the list rather than failing it.
+                continue;
+            }
             let object: ConfirmationObject =
                 serde_json::from_slice(&decrypt_object(connection, &self.root, &object_id)?)
                     .map_err(serialization_error)?;
@@ -4619,6 +4627,10 @@ impl SemanticStore {
             let (event_seq, event_json, object_id) = row.map_err(database_error)?;
             let event_seq = u64::try_from(event_seq)
                 .map_err(|_| SemanticError::CorruptLedger("negative event sequence".to_owned()))?;
+            if object_is_purged(connection, &object_id)? {
+                // Purged proposal: left out of the Inbox rather than failing it.
+                continue;
+            }
             let envelope: EventEnvelope =
                 serde_json::from_slice(&event_json).map_err(serialization_error)?;
             let proposal: ProposalObject =
@@ -4729,6 +4741,10 @@ impl SemanticStore {
                     |row| row.get(0),
                 )
                 .map_err(database_error)?;
+            if object_is_purged(connection, &object_id)? {
+                // Purged: left out of the list rather than failing it.
+                continue;
+            }
             let object: ConfirmationObject =
                 serde_json::from_slice(&decrypt_object(connection, &self.root, &object_id)?)
                     .map_err(serialization_error)?;
@@ -8666,6 +8682,13 @@ fn resolve_proposal_by_id(
         let (event_seq, event_json, object_id) = row.map_err(database_error)?;
         let event_seq = u64::try_from(event_seq)
             .map_err(|_| SemanticError::CorruptLedger("negative event sequence".to_owned()))?;
+        // A purged proposal may be the one asked for, but its id is only
+        // inside the encrypted object, so we can't tell. Skip it instead of
+        // failing the lookup of every older proposal; asking for the purged
+        // proposal itself then ends in MissingDependency below.
+        if object_is_purged(connection, &object_id)? {
+            continue;
+        }
         let proposal: ProposalObject =
             serde_json::from_slice(&decrypt_object(connection, root, &object_id)?)
                 .map_err(serialization_error)?;
@@ -8888,15 +8911,32 @@ fn object_path(root: &Path, object_id: &str) -> Result<PathBuf> {
     Ok(root.join("objects").join(&digest[..2]).join(digest))
 }
 
-/// Reads and decrypts an object using an already-open connection or
-/// transaction. Callers already inside a mutation transaction must use this
-/// directly (opening a second connection would block on SQLite's single
-/// writer); callers with no open transaction should use `read_object`.
-fn decrypt_object(connection: &Connection, root: &Path, object_id: &str) -> Result<Vec<u8>> {
-    // Sealed check and deny check run against the SAME connection/transaction
-    // as the plaintext resolution below, so a concurrent registry_denied
-    // commit can never land between "not denied" and "here is the plaintext"
-    // (ADR Decision 7: fail closed for denied IDs after registry_denied).
+/// Whether `object_id` is in the local purge registry. List reads use this
+/// to leave a purged object out instead of failing the whole list; a lookup
+/// of one object still goes through [`decrypt_object`], which fails closed
+/// with `Denied`. Like `decrypt_object`, it fails with `RegistrySealed` first
+/// when the registry is sealed, because a sealed local registry may be
+/// missing denials and an empty list would then be a wrong answer.
+fn object_is_purged(connection: &Connection, object_id: &str) -> Result<bool> {
+    ensure_registry_unsealed(connection)?;
+    object_is_denied(connection, object_id)
+}
+
+/// Whether `object_id` is in `purge_denied_ids`, with no seal check.
+fn object_is_denied(connection: &Connection, object_id: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT 1 FROM purge_denied_ids WHERE denied_id=?1",
+            [object_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|found| found.is_some())
+        .map_err(database_error)
+}
+
+/// Fails with `RegistrySealed` while the local purge registry is sealed.
+fn ensure_registry_unsealed(connection: &Connection) -> Result<()> {
     let sealed: String = connection
         .query_row(
             "SELECT value FROM meta WHERE key='registry_sealed'",
@@ -8909,15 +8949,20 @@ fn decrypt_object(connection: &Connection, root: &Path, object_id: &str) -> Resu
             "purge registry is not synced with a quorum of replication targets".to_owned(),
         ));
     }
-    let denied: Option<i64> = connection
-        .query_row(
-            "SELECT 1 FROM purge_denied_ids WHERE denied_id=?1",
-            [object_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(database_error)?;
-    if denied.is_some() {
+    Ok(())
+}
+
+/// Reads and decrypts an object using an already-open connection or
+/// transaction. Callers already inside a mutation transaction must use this
+/// directly (opening a second connection would block on SQLite's single
+/// writer); callers with no open transaction should use `read_object`.
+fn decrypt_object(connection: &Connection, root: &Path, object_id: &str) -> Result<Vec<u8>> {
+    // Sealed check and deny check run against the SAME connection/transaction
+    // as the plaintext resolution below, so a concurrent registry_denied
+    // commit can never land between "not denied" and "here is the plaintext"
+    // (ADR Decision 7: fail closed for denied IDs after registry_denied).
+    ensure_registry_unsealed(connection)?;
+    if object_is_denied(connection, object_id)? {
         return Err(SemanticError::Denied(object_id.to_owned()));
     }
     pause_read_after_deny_check_if_armed(root);

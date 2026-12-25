@@ -1216,3 +1216,167 @@ fn hard_purge_erases_the_plain_text_search_copy_of_the_value() {
     drop(parent);
     drop(other_reader);
 }
+
+#[test]
+fn list_reads_leave_a_purged_claim_out_instead_of_failing() {
+    let targets_parent = tempfile::tempdir().unwrap();
+    let targets = two_targets(targets_parent.path());
+    let (_parent, _root, store, context) = fixture_with_targets(targets);
+    let object_id = confirm_a_claim(&store, &context);
+    confirm_filler(&store, &context, "keep");
+
+    let head = store.ledger_head().unwrap();
+    let before = store.all_claims_current(head, Utc::now()).unwrap();
+    assert_eq!(before.active.len(), 2);
+    let purged = before
+        .active
+        .iter()
+        .find(|view| view.subject == "project:brain")
+        .unwrap()
+        .clone();
+    let entity_id = purged.entity_id.unwrap();
+
+    let preview = store
+        .purge_preview(std::slice::from_ref(&object_id))
+        .unwrap();
+    let receipt = store
+        .purge_execute(&context, "purge-op", &preview.preview_hash, &preview.nonce)
+        .unwrap();
+    assert_eq!(receipt.state, "completed");
+
+    // The whole-store list (Console search/subject/inbox/galaxy, brain_get,
+    // brain_status, projections) still works and simply leaves the purged
+    // claim out.
+    let head = store.ledger_head().unwrap();
+    let after = store.all_claims_current(head, Utc::now()).unwrap();
+    let subjects: Vec<&str> = after
+        .active
+        .iter()
+        .chain(&after.future)
+        .chain(&after.past)
+        .map(|view| view.subject.as_str())
+        .collect();
+    assert_eq!(subjects, vec!["project:keep"]);
+
+    // A fact's history and an entity's claims leave it out the same way.
+    assert!(
+        store
+            .claim_timeline(Some("projects"), "project:brain", "deployment")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .claims_for_entity(&context, entity_id)
+            .unwrap()
+            .iter()
+            .all(|view| view.claim_id != purged.claim_id)
+    );
+
+    // A lookup of exactly that fact still fails closed, as before.
+    assert!(matches!(
+        store.claims_current(head, Utc::now(), "projects", "project:brain", "deployment"),
+        Err(SemanticError::Denied(_))
+    ));
+}
+
+/// Captures and proposes a claim for `project:{tag}` without confirming it.
+fn propose_pending(store: &SemanticStore, context: &TrustedContext, tag: &str) {
+    store
+        .capture(context, capture(&format!("cap-{tag}"), tag.as_bytes()))
+        .unwrap();
+    let mut pending = draft();
+    pending.subject = format!("project:{tag}");
+    store
+        .propose(
+            context,
+            ProposeCommand {
+                operation_id: format!("prop-{tag}"),
+                capture_operation_id: format!("cap-{tag}"),
+                draft: pending,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn purging_a_proposal_object_leaves_the_inbox_working() {
+    let targets_parent = tempfile::tempdir().unwrap();
+    let targets = two_targets(targets_parent.path());
+    let (parent, root, store, context) = fixture_with_targets(targets.clone());
+    propose_pending(&store, &context, "older");
+    store
+        .capture(&context, capture("cap", b"evidence bytes"))
+        .unwrap();
+    let proposal_object_id = store
+        .propose(
+            &context,
+            ProposeCommand {
+                operation_id: "prop".to_owned(),
+                capture_operation_id: "cap".to_owned(),
+                draft: draft(),
+            },
+        )
+        .unwrap()
+        .event
+        .payload
+        .object_id;
+    let object_id = store
+        .confirm(
+            &context,
+            ConfirmCommand {
+                operation_id: "confirm".to_owned(),
+                proposal_operation_id: "prop".to_owned(),
+            },
+        )
+        .unwrap()
+        .event
+        .payload
+        .object_id;
+    propose_pending(&store, &context, "newer");
+
+    // The full erase the README describes: proposal and confirmation.
+    let preview = store
+        .purge_preview(&[proposal_object_id, object_id])
+        .unwrap();
+    let receipt = store
+        .purge_execute(&context, "purge-op", &preview.preview_hash, &preview.nonce)
+        .unwrap();
+    assert_eq!(receipt.state, "completed");
+
+    // The Inbox still lists both pending proposals, and each one's
+    // evidence still opens, the older one included.
+    let pending = store.list_pending_proposals().unwrap();
+    let mut subjects: Vec<&str> = pending.iter().map(|p| p.subject.as_str()).collect();
+    subjects.sort_unstable();
+    assert_eq!(subjects, vec!["project:newer", "project:older"]);
+    for proposal in &pending {
+        store.evidence_for(proposal.proposal_id).unwrap();
+    }
+    let head = store.ledger_head().unwrap();
+    assert!(
+        store
+            .all_claims_current(head, Utc::now())
+            .unwrap()
+            .active
+            .is_empty()
+    );
+
+    // A sealed registry may be missing denials, so the lists say sealed
+    // rather than answering with what is left.
+    drop(store);
+    for target in &targets {
+        std::fs::remove_dir_all(target).unwrap();
+    }
+    let sealed = SemanticStore::open(&root, enabled_with_targets(parent.path(), targets)).unwrap();
+    assert!(sealed.is_registry_sealed().unwrap());
+    let head = sealed.ledger_head().unwrap();
+    assert!(matches!(
+        sealed.all_claims_current(head, Utc::now()),
+        Err(SemanticError::RegistrySealed(_))
+    ));
+    assert!(matches!(
+        sealed.list_pending_proposals(),
+        Err(SemanticError::RegistrySealed(_))
+    ));
+}
