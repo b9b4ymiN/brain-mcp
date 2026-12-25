@@ -109,7 +109,9 @@ the search index and rewrites the database file (`VACUUM`, then a WAL
 checkpoint), so that text is gone from the store's files too. The value is also in the
 fact's proposal object, so name both the proposal and the confirmation object
 to erase it fully. The fact's subject, predicate and domain stay, because
-other facts and the entity model share them; only the value is erased. The keys
+other facts and the entity model share them; only the value is erased.
+Search, lists, `brain_get` and a fact's history then leave the purged fact
+out, as if it had never been confirmed. The keys
 sit in the same SQLite file, so this encryption is for erasing, not for
 secrecy: anyone who copies all of `data/` can read the facts. Protect the disk
 itself (for example, VM disk encryption).
